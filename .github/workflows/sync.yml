@@ -11,7 +11,7 @@ on:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 30     # 4 accounts × ~5 min per TAN approval
+    timeout-minutes: 45     # 6 accounts × ~5 min per TAN approval, plus setup and sync
 
     steps:
       - uses: actions/checkout@v4
@@ -40,6 +40,12 @@ jobs:
           ACCOUNTS__DEPOT22__ZUGANGSNUMMER: ${{ secrets.ACCOUNTS__DEPOT22__ZUGANGSNUMMER }}
           ACCOUNTS__DEPOT22__PIN: ${{ secrets.ACCOUNTS__DEPOT22__PIN }}
           ACCOUNTS__DEPOT22__DISPLAY_NAME: ${{ secrets.ACCOUNTS__DEPOT22__DISPLAY_NAME }}
+          ACCOUNTS__DEPOTSVEN__ZUGANGSNUMMER: ${{ secrets.ACCOUNTS__DEPOTSVEN__ZUGANGSNUMMER }}
+          ACCOUNTS__DEPOTSVEN__PIN: ${{ secrets.ACCOUNTS__DEPOTSVEN__PIN }}
+          ACCOUNTS__DEPOTSVEN__DISPLAY_NAME: ${{ secrets.ACCOUNTS__DEPOTSVEN__DISPLAY_NAME }}
+          ACCOUNTS__DEPOTGERD__ZUGANGSNUMMER: ${{ secrets.ACCOUNTS__DEPOTGERD__ZUGANGSNUMMER }}
+          ACCOUNTS__DEPOTGERD__PIN: ${{ secrets.ACCOUNTS__DEPOTGERD__PIN }}
+          ACCOUNTS__DEPOTGERD__DISPLAY_NAME: ${{ secrets.ACCOUNTS__DEPOTGERD__DISPLAY_NAME }}
           MONGODB_CONNECTION_STRING: ${{ secrets.MONGODB_CONNECTION_STRING }}
           MONGODB_DATABASE: finance
         run: uv run python -m functions.sync.run --accounts "${{ inputs.accounts }}"

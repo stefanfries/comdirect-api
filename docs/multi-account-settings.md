@@ -118,7 +118,7 @@ ACCOUNTS__DEPOT11__PIN
 ACCOUNTS__DEPOT11__DISPLAY_NAME   ← optional but recommended
 ```
 
-The GitHub workflow currently maps only `DEPOT11`, `DEPOT12`, `DEPOT21`, and `DEPOT22`. Add an account's environment variables to the workflow before using another account in Actions; local runs can use any number of configured accounts. The `workflow_dispatch` trigger exposes an optional `accounts` input field to sync specific mapped accounts (e.g. `DEPOT11,DEPOT22`).
+The GitHub workflow currently maps `DEPOT11`, `DEPOT12`, `DEPOT21`, `DEPOT22`, `DEPOTSVEN`, and `DEPOTGERD`. Add an account's environment variables to the workflow before using another account in Actions; local runs can use any number of configured accounts. The `workflow_dispatch` trigger exposes an optional `accounts` input field to sync specific mapped accounts (e.g. `DEPOT11,DEPOT22`).
 
 The workflow does not currently pass `DEPOT_TRANSACTIONS_LOOKBACK_DAYS` to the sync process, so
 GitHub Actions uses the default of 365 days. For local runs, set it in `.env` or use

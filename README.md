@@ -173,10 +173,10 @@ The workflow installs dependencies, runs `python -m functions.sync.run --account
 | `ACCOUNTS__DEPOT11__ZUGANGSNUMMER` | Account login number |
 | `ACCOUNTS__DEPOT11__PIN` | Account PIN |
 | `ACCOUNTS__DEPOT11__DISPLAY_NAME` | Human-readable label (optional) |
-| `ACCOUNTS__DEPOT12__*`, `ACCOUNTS__DEPOT21__*`, `ACCOUNTS__DEPOT22__*` | Other account groups currently mapped in the workflow |
+| `ACCOUNTS__DEPOT12__*`, `ACCOUNTS__DEPOT21__*`, `ACCOUNTS__DEPOT22__*`, `ACCOUNTS__DEPOTSVEN__*`, `ACCOUNTS__DEPOTGERD__*` | Other account groups currently mapped in the workflow |
 | `MONGODB_CONNECTION_STRING` | Atlas connection string |
 
-The workflow maps four account prefixes: `DEPOT11`, `DEPOT12`, `DEPOT21`, and `DEPOT22`. Add the credentials for another account to the workflow's `Run sync` environment before using it in Actions. The optional **`accounts` input** accepts a comma-separated list (e.g. `DEPOT11,DEPOT22`, case-insensitive) to sync only specific mapped accounts. Leave blank to sync all mapped accounts.
+The workflow maps six account prefixes: `DEPOT11`, `DEPOT12`, `DEPOT21`, `DEPOT22`, `DEPOTSVEN`, and `DEPOTGERD`. Add the credentials for another account to the workflow's `Run sync` environment before using it in Actions. The optional **`accounts` input** accepts a comma-separated list (e.g. `DEPOT11,DEPOT22`, case-insensitive) to sync only specific mapped accounts. Leave blank to sync all mapped accounts.
 
 The workflow does not currently pass `DEPOT_TRANSACTIONS_LOOKBACK_DAYS` to the sync process, so Actions uses the default of 365 days. For local runs, set the variable in `.env` or use `--lookback-days`.
 

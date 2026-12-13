@@ -479,10 +479,10 @@ Approve each push TAN on your phone within ~60 seconds of triggering the workflo
 | `ACCOUNTS__DEPOT11__ZUGANGSNUMMER` | Account login number |
 | `ACCOUNTS__DEPOT11__PIN` | Account PIN |
 | `ACCOUNTS__DEPOT11__DISPLAY_NAME` | Human-readable label (optional, stored in MongoDB) |
-| Additional account prefixes | `DEPOT12`, `DEPOT21`, and `DEPOT22` are also mapped by the current workflow |
+| Additional account prefixes | `DEPOT12`, `DEPOT21`, `DEPOT22`, `DEPOTSVEN`, and `DEPOTGERD` are also mapped by the current workflow |
 | `MONGODB_CONNECTION_STRING` | Atlas connection string |
 
-The workflow maps only `DEPOT11`, `DEPOT12`, `DEPOT21`, and `DEPOT22`. Add environment entries
+The workflow maps `DEPOT11`, `DEPOT12`, `DEPOT21`, `DEPOT22`, `DEPOTSVEN`, and `DEPOTGERD`. Add environment entries
 for any additional account before using it in Actions; local configuration can include more.
 
 The workflow does not currently pass `DEPOT_TRANSACTIONS_LOOKBACK_DAYS` to the sync process, so
