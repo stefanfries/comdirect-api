@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import sys
 from datetime import date, timedelta
 
@@ -84,7 +85,13 @@ async def main() -> None:
 
         result = await run_account_syncs(repo, accounts, lookback)
         print(json.dumps(result, default=str, indent=2))
-        logger.info("Sync completed successfully")
+        if any(account["status"] == "partial" for account in result.values()):
+            message = "Sync completed partially: execution details are incomplete"
+            logger.warning(message)
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                print(f"::warning::{message}", flush=True)
+        else:
+            logger.info("Sync completed successfully")
     finally:
         await repo.close()
 

@@ -600,7 +600,10 @@ run ID** (there is a different ID for each account, including accounts in the sa
 `account_name` is the configured account key, normally lowercase from environment settings.
 `depot_ids` is null until a complete, validated depot list is recorded, then an array of unique
 depot IDs (an empty array means no depots). `complete` is written only after balance, discovery,
-both order feeds, positions and transactions all succeed. `failed` records a completion time
+both order feeds, positions and transactions all succeed. `partial` with error code
+`order_fill_incomplete` means the other steps completed, but at least one fill feed has
+unverified execution details. The CLI logs a warning, and GitHub Actions also emits a warning
+annotation; the workflow succeeds for this partial outcome. `failed` records a completion time
 and a fixed sanitized `error_code`: `authentication_failed` for the account whose authentication
 failed, `sync_aborted` for other selected accounts skipped after that failure, or `sync_failed`
 for a later failure. `in_progress` has a null completion time and error code; cancellation,
@@ -636,6 +639,14 @@ tokens, TAN data, exception messages or broker responses are stored in this reco
    A complete overall attempt with `depot_ids: []` has no depot feeds to check. These rechecks
    detect concurrent changes during the read; they do not prevent a new run immediately afterward
    or provide an atomic snapshot across collections. Apply any required freshness policy separately.
+
+Consumers that need only active orders may accept a `partial` overall attempt with
+`error_code == "order_fill_incomplete"` instead of `complete`. They must still select and recheck
+the latest overall attempt with the tie checks above, require a valid depot list and completion
+time, and independently validate and recheck a latest `complete` active-order snapshot for every
+depot with a matching run ID. This does not make the fill feed complete or authorize using it.
+Balance, position and transaction documents are not correlated to the overall run ID and do not
+form an atomic snapshot with the order book.
 
 Read from the primary, not a potentially lagging secondary. Use an appropriate acknowledged write
 concern and consistent read concern for the MongoDB deployment; rechecks are not a substitute for
@@ -780,8 +791,9 @@ per observed broker order:
 Amount values are decimal strings with broker units; optional amounts and execution fields may be
 null. `executions` is null when no details have ever been observed, or an array of observed fills.
 For a cancelled or expired order, a missing executed quantity is stored as null and the order is
-marked incomplete; known fills are retained. The fill-sync attempt is marked `failed` and the
-full sync reports failure.
+marked incomplete; known fills are retained. The fill-sync and overall account attempts are
+marked `partial` when all other steps succeed. There is no verified deadline for the broker to
+provide the missing information.
 Fees are explicitly unavailable and are never inferred. `execution_timestamp` is copied verbatim:
 the bundled documentation calls it an order-entry timestamp, so its exact fill-time meaning is not
 verified. No transaction booking date is substituted.
@@ -789,8 +801,9 @@ verified. No transaction booking date is substituted.
 Each attempt has an independently inserted `depot_order_fill_syncs` document containing `_id`,
 `account_name`, `depot_id`, `run_id` (the overall ObjectId, or null for a standalone attempt),
 UTC BSON `sync_started_at`, nullable `sync_completed_at`, `status`
-(`in_progress`, `complete`, or `failed`), nullable `counts`, and nullable `error_code`
-(`order_fill_sync_failed` on failure). Completed attempt counts contain `discovered`, `inserted`,
+(`in_progress`, `complete`, `partial`, or `failed`), nullable `counts`, and nullable `error_code`
+(`order_fill_incomplete` for partial, `order_fill_sync_failed` on failure). Completed attempt
+counts contain `discovered`, `inserted`,
 `updated`, `unchanged`, and `failed`; an incomplete order can count in both an outcome and
 `failed`. A list-read failure may have zero discovered orders. Finalization is an atomic update
 of the attempt document, **not** an atomic multi-document order snapshot.
@@ -802,7 +815,7 @@ attempt. Only `complete` permits using the feed as the current observed order li
 the number of records to equal `counts.discovered` and every `execution_details_complete` to be
 true, then recheck that the latest attempt is unchanged and complete. A later in-progress attempt
 can update individual order documents while they are being read. Old orders remain in the collection
-but are not necessarily in the latest list. Missing/failed/in-progress attempts, changed attempts,
+but are not necessarily in the latest list. Missing/partial/failed/in-progress attempts, changed attempts,
 missing documents or incomplete order details mean the feed is not complete. Check the overall
 sync contract above too: failures before depot discovery or a MongoDB write can prevent an attempt record.
 There is no automatic freshness deadline.

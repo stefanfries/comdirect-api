@@ -63,7 +63,11 @@ async def run_account_syncs(
             except Exception as exc:
                 logger.error("Could not finalize account sync: %s", type(exc).__name__)
             raise
-        await repo.finish_account_sync(run_id, "complete", None)
+        status = result["status"]
+        error_code = "order_fill_incomplete" if status == "partial" else None
+        await repo.finish_account_sync(run_id, status, error_code)
+        if status == "partial":
+            logger.warning("Account sync is partial: execution details are incomplete")
         return result
 
     results = await asyncio.gather(
@@ -422,6 +426,7 @@ class SyncService:
             self._account_name, depot_id, started_at, self._run_id
         )
         counts = {"discovered": 0, "inserted": 0, "updated": 0, "unchanged": 0, "failed": 0}
+        detail_failures = False
         try:
             orders = await self._client.get_depot_orders(depot_id=depot_id, with_attr="instrument")
             orders, _ = await self._resolve_order_book(orders, depot_id)
@@ -438,13 +443,25 @@ class SyncService:
                     counts[outcome] += 1
                     if not complete:
                         counts["failed"] += 1
-                        logger.error("Incomplete execution details for order %s", listed.order_id)
+                        if document["executed_quantity"] is None:
+                            reason = "missing executed quantity"
+                        elif document["executions"] is None:
+                            reason = "missing executions"
+                        elif not document["execution_details_complete"]:
+                            reason = "invalid or inconsistent execution details"
+                        else:
+                            reason = "execution history conflicts with previously stored fills"
+                        logger.warning(
+                            "Incomplete execution details for order %s: %s",
+                            listed.order_id, reason,
+                        )
                 except Exception as exc:
+                    detail_failures = True
                     counts["failed"] += 1
                     logger.error(
                         "Order detail sync failed for %s: %s", listed.order_id, type(exc).__name__
                     )
-            if counts["failed"]:
+            if detail_failures:
                 raise ValueError("One or more order details could not be synchronized completely")
         except Exception:
             try:
@@ -454,8 +471,10 @@ class SyncService:
             except Exception:
                 logger.exception("Could not record order fill sync failure for depot %s", depot_id)
             raise
-        await self._repo.finish_order_fill_sync(attempt_id, "complete", counts, None)
-        return {"status": "complete", **counts}
+        status = "partial" if counts["failed"] else "complete"
+        error_code = "order_fill_incomplete" if status == "partial" else None
+        await self._repo.finish_order_fill_sync(attempt_id, status, counts, error_code)
+        return {"status": status, **counts}
 
     @staticmethod
     def _extract_instrument_identifiers(txn) -> tuple[str | None, str | None]:
@@ -904,7 +923,7 @@ class SyncService:
 
     async def run_full_sync(self) -> dict:
         """Run a complete sync: balances and each depot's orders, positions and transactions."""
-        result: dict = {"account_balances": {}, "depots": []}
+        result: dict = {"status": "complete", "account_balances": {}, "depots": []}
 
         balance_failure = None
         try:
@@ -953,6 +972,8 @@ class SyncService:
                 order_failures.append(exc)
                 fill_result = {"status": "failed"}
             fill_results.append(fill_result)
+            if fill_result["status"] == "partial":
+                result["status"] = "partial"
 
         if balance_failure is not None:
             raise balance_failure

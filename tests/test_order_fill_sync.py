@@ -259,7 +259,25 @@ async def test_fill_sync_detail_failure_does_not_skip_other_orders():
 
 
 @pytest.mark.asyncio
-async def test_cancelled_order_missing_executed_quantity_marks_fill_attempt_failed():
+async def test_incomplete_details_do_not_mask_order_request_failure():
+    client, repo = AsyncMock(), AsyncMock()
+    incomplete = order(executions=None)
+    other = order("ORDER2", executions=[fill()])
+    client.get_depot_orders.return_value = Orders(
+        paging={"index": 0, "matches": 2}, values=[incomplete, other]
+    )
+    client.get_order.side_effect = [incomplete, RuntimeError("request failed")]
+    repo.upsert_depot_order.return_value = ("inserted", False)
+
+    with pytest.raises(ValueError, match="order details"):
+        await SyncService(client, repo, "test").sync_depot_order_fills("DEPOT1")
+
+    assert repo.finish_order_fill_sync.await_args.args[1] == "failed"
+    assert repo.finish_order_fill_sync.await_args.args[2]["failed"] == 2
+
+
+@pytest.mark.asyncio
+async def test_cancelled_order_missing_executed_quantity_marks_fill_attempt_partial(caplog):
     client = AsyncMock()
     repo = repository()
     attempts = AsyncMock()
@@ -275,14 +293,32 @@ async def test_cancelled_order_missing_executed_quantity_marks_fill_attempt_fail
     )
     client.get_order.return_value = cancelled
 
-    with pytest.raises(ValueError, match="order details"):
-        await SyncService(client, repo, "test").sync_depot_order_fills("DEPOT1")
+    result = await SyncService(client, repo, "test").sync_depot_order_fills("DEPOT1")
 
     stored = repo._db["depot_orders"].docs[0]
     assert stored["order_status"] == "CANCELLED_USER"
     assert stored["executed_quantity"] is None
     assert stored["execution_details_complete"] is False
-    assert attempts.update_one.await_args.args[1]["$set"]["status"] == "failed"
+    assert result["status"] == "partial" and result["failed"] == 1
+    update = attempts.update_one.await_args.args[1]["$set"]
+    assert (update["status"], update["error_code"]) == ("partial", "order_fill_incomplete")
+    assert "Incomplete execution details for order ORDER1: missing executed quantity" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_fill_sync_reports_conflict_with_previously_stored_fills(caplog):
+    client, repo = AsyncMock(), AsyncMock()
+    detail = order(executions=[fill()])
+    client.get_depot_orders.return_value = Orders(
+        paging={"index": 0, "matches": 1}, values=[detail]
+    )
+    client.get_order.return_value = detail
+    repo.upsert_depot_order.return_value = ("updated", False)
+
+    result = await SyncService(client, repo, "test").sync_depot_order_fills("DEPOT1")
+
+    assert result["status"] == "partial"
+    assert "execution history conflicts with previously stored fills" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -290,7 +326,7 @@ async def test_cancelled_order_missing_executed_quantity_marks_fill_attempt_fail
     "executions",
     [None, [], [fill(timestamp=None)], [fill(quantity="2")]],
 )
-async def test_missing_or_inconsistent_execution_details_fail_visible(executions):
+async def test_missing_or_inconsistent_execution_details_are_partial(executions):
     client, repo = AsyncMock(), AsyncMock()
     listed = order()
     client.get_depot_orders.return_value = Orders(
@@ -301,9 +337,9 @@ async def test_missing_or_inconsistent_execution_details_fail_visible(executions
         "inserted", row["execution_details_complete"]
     )
 
-    with pytest.raises(ValueError, match="order details"):
-        await SyncService(client, repo, "test").sync_depot_order_fills("DEPOT1")
-    assert repo.finish_order_fill_sync.await_args.args[1] == "failed"
+    result = await SyncService(client, repo, "test").sync_depot_order_fills("DEPOT1")
+    assert result["status"] == "partial"
+    assert repo.finish_order_fill_sync.await_args.args[1] == "partial"
     assert repo.upsert_depot_order.await_args.args[0]["execution_details_complete"] is False
 
 
@@ -320,8 +356,8 @@ async def test_missing_execution_status_is_not_claimed_complete():
     repo.upsert_depot_order.side_effect = lambda row, *_: (
         "inserted", row["execution_details_complete"]
     )
-    with pytest.raises(ValueError, match="order details"):
-        await SyncService(client, repo, "test").sync_depot_order_fills("DEPOT1")
+    result = await SyncService(client, repo, "test").sync_depot_order_fills("DEPOT1")
+    assert result["status"] == "partial"
     row = repo.upsert_depot_order.await_args.args[0]
     assert row["execution_details_complete"] is False
     assert row["executions"][0]["execution_status"] is None
@@ -430,7 +466,7 @@ async def test_mongo_initializes_unique_order_and_attempt_indexes():
 
 
 @pytest.mark.asyncio
-async def test_full_sync_exposes_fill_failure_without_invalidating_order_snapshot():
+async def test_full_sync_exposes_partial_fills_without_invalidating_order_snapshot():
     client, repo = AsyncMock(), AsyncMock()
     client.get_account_balances.return_value = MagicMock(values=[])
     client.get_account_depots.return_value = MagicMock(
@@ -449,9 +485,10 @@ async def test_full_sync_exposes_fill_failure_without_invalidating_order_snapsho
     client.get_depot_positions.return_value = MagicMock(values=[])
     repo.get_latest_depot_snapshot.return_value = None
 
-    with pytest.raises(RuntimeError, match="order syncs failed"):
-        await SyncService(client, repo, "test").run_full_sync()
+    result = await SyncService(client, repo, "test").run_full_sync()
 
+    assert result["status"] == "partial"
+    assert result["depots"][0]["order_fills"]["status"] == "partial"
     assert repo.finish_order_snapshot.await_args.args[1] == "complete"
-    assert repo.finish_order_fill_sync.await_args.args[1] == "failed"
+    assert repo.finish_order_fill_sync.await_args.args[1] == "partial"
     repo.insert_depot_snapshot.assert_awaited_once()

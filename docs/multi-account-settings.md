@@ -149,9 +149,11 @@ See [collection details](ARCHITECTURE.md#mongodb-collections).
 Each depot in a complete depot list gets its own order-book attempt under the configured
 `account_name`. Both the active-order and fill attempts carry the overall account run ID.
 Consumers must first select the latest overall attempt without filtering by status, then verify
-that both latest depot feeds belong to it and are complete. A complete empty order array means
-no active orders; failed, in-progress, or missing attempts do not. Never fall back to an older
-success after a recorded failure or interruption. Follow the
+that both latest depot feeds belong to it and are complete before using the combined feed.
+Consumers needing only active orders may instead follow the partial-attempt procedure in the
+overall contract. A complete empty order array means no active orders; failed, in-progress,
+or missing attempts do not. Never fall back to an older success after a recorded failure,
+partial attempt, or interruption. Follow the
 [overall consumer contract](ARCHITECTURE.md#account_sync_attempts--overall-account-sync-contract-for-alpha-agents)
 for tie handling, concurrency checks, and exact feed validation.
 
@@ -164,8 +166,10 @@ Snapshots have no automatic expiry. Trigger a new sync after placing or changing
 display the sync timestamps. See the [full order snapshot contract](ARCHITECTURE.md#depot_order_snapshots--one-atomic-document-per-attempt).
 Fill-aware order records and their separate attempts use the same `account_name` and `depot_id`;
 see the [fill feed contract](ARCHITECTURE.md#depot_orders-and-depot_order_fill_syncs--fill-aware-order-feed).
-If a cancelled order lacks its executed quantity, the fill attempt is marked failed and the overall
-workflow fails; consumers must not interpret the missing quantity as zero.
+If a cancelled order lacks its executed quantity, the fill and overall attempts are marked
+`partial` when the remaining steps succeed. GitHub Actions succeeds with a warning; consumers
+must not interpret the missing quantity as zero or the fill feed as complete. The workflow log
+identifies this condition as `missing executed quantity`, without logging the quantity values.
 
 ## Notes
 

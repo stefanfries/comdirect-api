@@ -5,17 +5,19 @@
 - The sync records active order-book snapshots in `depot_order_snapshots` and
   maintains fill-aware order records in `depot_orders`.
 - `depot_order_fill_syncs` records fill-sync attempts and their outcome. Missing or
-  ambiguous execution details fail the attempt without deleting known fills.
+  ambiguous execution details mark the attempt partial without deleting known fills;
+  request and storage errors still fail.
 - `account_sync_attempts` records one overall attempt per selected account before
   authentication; active-order and fill attempts carry its run ID. Consumers must
-  validate both feeds against the latest overall attempt and must not fall back after
-  a recorded failure or interruption.
+  validate both feeds against the latest overall attempt when using the combined feed.
+  Active-order-only consumers may follow the partial-attempt procedure in the overall
+  contract. Consumers must not fall back after a partial attempt, failure or interruption.
 - A live read-only check confirmed an `OPEN` order can omit `executedQuantity` and
   return an empty execution list. The sync handles this documented zero-execution
   case; the user has since reported a successful GitHub sync.
 - A `CANCELLED_USER` response omitted both executed and open quantities and had an
   empty execution list. The fill feed records the order as incomplete rather than
-  assuming no fills.
+  assuming no fills. The overall account attempt is partial if all other work succeeds.
 - Order placement, modification, cancellation, and matching orders to Alpha Agents
   executions remain out of scope.
 

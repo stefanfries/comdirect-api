@@ -8,7 +8,7 @@ import pytest
 from bson import ObjectId
 from pydantic import SecretStr
 
-from comdirect_api.models.orders import Orders
+from comdirect_api.models.orders import Order, Orders
 from comdirect_api.settings import AccountSettings
 from functions.sync.mongo_repo import MongoRepo
 from functions.sync.sync_service import SyncService, run_account_syncs
@@ -91,6 +91,66 @@ async def test_success_records_depots_and_correlates_both_feeds(repo, other_step
         assert all(feed["run_id"] == attempt["_id"] and feed["status"] == "complete"
                    for feed in feeds)
     assert "secret" not in repr(attempt) and "login" not in repr(attempt)
+
+
+@pytest.mark.asyncio
+async def test_incomplete_fills_record_partial_account_and_finish_other_work(repo, other_steps):
+    broker = client()
+    cancelled = Order(
+        orderId="ORDER1", depotId="DEPOT1", orderStatus="CANCELLED_USER", side="BUY",
+        quantity={"value": "10", "unit": "XXC"},
+        cancelledQuantity={"value": "10", "unit": "XXC"}, executions=[],
+    )
+    broker.get_depot_orders.return_value = Orders(
+        paging={"index": 0, "matches": 1}, values=[cancelled]
+    )
+    broker.get_order.return_value = cancelled
+    with (
+        patch("functions.sync.sync_service.ComdirectClient.create", new=AsyncMock(
+            return_value=broker
+        )),
+        patch.object(repo, "upsert_depot_order", new=AsyncMock(return_value=("inserted", False))),
+    ):
+        result = await run_account_syncs(repo, {"first": account()}, "2026-01-01")
+
+    attempt = repo._db["account_sync_attempts"].docs[0]
+    fills = repo._db["depot_order_fill_syncs"].docs[0]
+    active = repo._db["depot_order_snapshots"].docs[0]
+    assert (attempt["status"], attempt["error_code"]) == ("partial", "order_fill_incomplete")
+    assert (fills["status"], fills["error_code"], fills["run_id"]) == (
+        "partial", "order_fill_incomplete", attempt["_id"]
+    )
+    assert fills["counts"]["failed"] == 1
+    assert active["status"] == "complete" and active["run_id"] == attempt["_id"]
+    assert result["first"]["status"] == "partial"
+    other_steps.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_partial_fills_do_not_mask_later_sync_failure(repo, other_steps):
+    broker = client()
+    cancelled = Order(
+        orderId="ORDER1", depotId="DEPOT1", orderStatus="CANCELLED_USER", side="BUY",
+        quantity={"value": "10", "unit": "XXC"},
+        cancelledQuantity={"value": "10", "unit": "XXC"}, executions=[],
+    )
+    broker.get_depot_orders.return_value = Orders(
+        paging={"index": 0, "matches": 1}, values=[cancelled]
+    )
+    broker.get_order.return_value = cancelled
+    other_steps.side_effect = RuntimeError("transactions failed")
+    with (
+        patch("functions.sync.sync_service.ComdirectClient.create", new=AsyncMock(
+            return_value=broker
+        )),
+        patch.object(repo, "upsert_depot_order", new=AsyncMock(return_value=("inserted", False))),
+    ):
+        with pytest.raises(RuntimeError, match="transactions failed"):
+            await run_account_syncs(repo, {"first": account()}, "2026-01-01")
+
+    attempt = repo._db["account_sync_attempts"].docs[0]
+    assert (attempt["status"], attempt["error_code"]) == ("failed", "sync_failed")
+    assert repo._db["depot_order_fill_syncs"].docs[0]["status"] == "partial"
 
 
 @pytest.mark.asyncio
@@ -315,3 +375,27 @@ async def test_entrypoint_account_selection(monkeypatch, selection, expected):
     else:
         sync.assert_not_awaited()
     fake_repo.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_entrypoint_announces_partial_sync_in_github_actions(monkeypatch, capsys):
+    from functions.sync import run
+
+    repo = AsyncMock()
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setattr(run, "settings", SimpleNamespace(
+        accounts={"first": account()}, depot_transactions_lookback="date",
+        mongodb_connection_string=SecretStr("unused"), mongodb_database="test",
+    ))
+    monkeypatch.setattr(run, "_parse_args", lambda: SimpleNamespace(
+        accounts="", lookback_days=None, debug=False
+    ))
+    monkeypatch.setattr(run, "MongoRepo", lambda **kwargs: repo)
+    monkeypatch.setattr(run, "run_account_syncs", AsyncMock(return_value={
+        "first": {"status": "partial", "depots": []}
+    }))
+
+    await run.main()
+
+    assert "::warning::Sync completed partially" in capsys.readouterr().out
+    repo.close.assert_awaited_once()
