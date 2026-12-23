@@ -170,6 +170,8 @@ Snapshots have no automatic expiry. Trigger a new sync after placing or changing
 display the sync timestamps. See the [full order snapshot contract](ARCHITECTURE.md#depot_order_snapshots--one-atomic-document-per-attempt).
 Fill-aware order records and their separate attempts use the same `account_name` and `depot_id`;
 see the [fill feed contract](ARCHITECTURE.md#depot_orders-and-depot_order_fill_syncs--fill-aware-order-feed).
+If a cancelled order lacks its executed quantity, the fill attempt is marked failed and the overall
+workflow fails; consumers must not interpret the missing quantity as zero.
 
 ## Notes
 

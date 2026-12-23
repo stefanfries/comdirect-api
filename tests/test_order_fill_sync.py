@@ -9,6 +9,7 @@ import httpx
 import pytest
 from pymongo.errors import DuplicateKeyError
 
+from comdirect_api.models.base import AmountValue
 from comdirect_api.models.orders import Order, Orders
 from functions.sync.mongo_repo import MongoRepo
 from functions.sync.sync_service import SyncService
@@ -114,6 +115,49 @@ async def test_order_upsert_refreshes_and_preserves_known_fills():
 
 
 @pytest.mark.asyncio
+async def test_cancelled_order_missing_executed_quantity_preserves_known_fills():
+    repo = repository()
+    start = datetime(2026, 3, 19, tzinfo=UTC)
+    await repo.upsert_depot_order(document(order(executions=[fill()])), start, "01")
+    cancelled = order(status="CANCELLED_USER", executions=[])
+    cancelled.executed_quantity = None
+    cancelled.open_quantity = None
+    cancelled.cancelled_quantity = AmountValue(value=Decimal("7"), unit="XXC")
+
+    outcome, complete = await repo.upsert_depot_order(
+        document(cancelled), start + timedelta(seconds=1), "02"
+    )
+
+    assert (outcome, complete) == ("updated", False)
+    stored = repo._db["depot_orders"].docs[0]
+    assert stored["order_status"] == "CANCELLED_USER"
+    assert stored["executed_quantity"] is None
+    assert [execution["execution_id"] for execution in stored["executions"]] == ["FILL1"]
+    assert stored["execution_details_complete"] is False
+
+
+@pytest.mark.parametrize("status", ["EXECUTED", "SETTLED", "PARTIALLY_EXECUTED"])
+def test_missing_executed_quantity_rejected_for_filled_statuses(status):
+    detail = order(status=status, executions=[fill()])
+    detail.executed_quantity = None
+
+    with pytest.raises(ValueError, match="Missing order or execution amount"):
+        document(detail)
+
+
+def test_cancelled_order_fills_without_aggregate_remain_incomplete():
+    cancelled = order(status="CANCELLED_USER", executions=[fill()])
+    cancelled.executed_quantity = None
+    cancelled.open_quantity = None
+
+    result = document(cancelled)
+
+    assert result["executed_quantity"] is None
+    assert result["execution_details_complete"] is False
+    assert result["executions"][0]["execution_id"] == "FILL1"
+
+
+@pytest.mark.asyncio
 async def test_order_upsert_separates_depots_and_rejects_stale_updates():
     repo = repository()
     start = datetime(2026, 3, 19, tzinfo=UTC)
@@ -212,6 +256,33 @@ async def test_fill_sync_detail_failure_does_not_skip_other_orders():
     attempt, status, counts, code = repo.finish_order_fill_sync.await_args.args
     assert (attempt, status, code) == ("attempt", "failed", "order_fill_sync_failed")
     assert counts["discovered"] == 2 and counts["inserted"] == 1 and counts["failed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_order_missing_executed_quantity_marks_fill_attempt_failed():
+    client = AsyncMock()
+    repo = repository()
+    attempts = AsyncMock()
+    attempts.insert_one.return_value.inserted_id = "attempt"
+    attempts.update_one.return_value.matched_count = 1
+    repo._db["depot_order_fill_syncs"] = attempts
+    cancelled = order(status="CANCELLED_USER", executions=[])
+    cancelled.executed_quantity = None
+    cancelled.open_quantity = None
+    cancelled.cancelled_quantity = AmountValue(value=Decimal("10"), unit="XXC")
+    client.get_depot_orders.return_value = Orders(
+        paging={"index": 0, "matches": 1}, values=[cancelled]
+    )
+    client.get_order.return_value = cancelled
+
+    with pytest.raises(ValueError, match="order details"):
+        await SyncService(client, repo, "test").sync_depot_order_fills("DEPOT1")
+
+    stored = repo._db["depot_orders"].docs[0]
+    assert stored["order_status"] == "CANCELLED_USER"
+    assert stored["executed_quantity"] is None
+    assert stored["execution_details_complete"] is False
+    assert attempts.update_one.await_args.args[1]["$set"]["status"] == "failed"
 
 
 @pytest.mark.asyncio

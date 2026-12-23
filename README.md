@@ -204,8 +204,9 @@ The sync:
 - **Snapshots each depot's order book** — writes a separate `depot_order_snapshots` attempt with active orders, including partial fills. An empty successful book is distinct from a failed or interrupted attempt. See the [MongoDB contract](docs/ARCHITECTURE.md#depot_order_snapshots--one-atomic-document-per-attempt) before consuming it.
 - **Records orders and observed fills** — refreshes `depot_orders` from individual order details and tracks attempts in `depot_order_fill_syncs`. Missing or unverified execution details fail the attempt without deleting known fills. See the [fill feed contract](docs/ARCHITECTURE.md#depot_orders-and-depot_order_fill_syncs--fill-aware-order-feed).
 
-  **Limitation:** if a filled order omits the unverified `executionStatus` field, the fill sync
-  fails conservatively. Full live fill-history behavior remains unverified.
+  **Limitation:** a cancelled order without `executedQuantity`, or a filled order without the
+  unverified `executionStatus` field, causes the fill sync and full workflow to fail conservatively.
+  Full live fill-history behavior remains unverified.
 - **Backfills held-since on later syncs** — if Comdirect exposes the BUY/TRANSFER_IN transaction only on the next business day, a later depot sync can insert a new snapshot to populate `held_since_date` and `purchase_price_at_entry` even when quantity is unchanged.
 - **Preserves existing held-since metadata** — if a later sync cannot derive entry metadata from the current transaction window, previously stored `held_since_date` and `purchase_price_at_entry` are retained when quantity is unchanged (no metadata regression to null).
 - **Inserts depot transactions** — idempotent (skipped if already stored)

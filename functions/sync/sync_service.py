@@ -257,8 +257,16 @@ class SyncService:
             return {"value": str(value.value), "unit": value.unit}
 
         quantity = amount(order.quantity, required=True)
-        executed = amount(order.executed_quantity, required=True)
-        if quantity["unit"] != executed["unit"] or Decimal(quantity["value"]) <= 0:
+        cancelled_statuses = TERMINAL_ORDER_STATUSES - {"EXECUTED", "SETTLED"}
+        executed = amount(
+            order.executed_quantity,
+            required=not (order.order_status in cancelled_statuses
+                          and order.executed_quantity is None),
+        )
+        if (
+            Decimal(quantity["value"]) <= 0
+            or (executed is not None and quantity["unit"] != executed["unit"])
+        ):
             raise ValueError("Inconsistent order detail quantities")
         open_quantity = amount(order.open_quantity)
         cancelled_quantity = amount(order.cancelled_quantity)
@@ -271,14 +279,16 @@ class SyncService:
             (order.order_status in {"OPEN", "PARTIALLY_EXECUTED"} and (
                 open_quantity is None or Decimal(open_quantity["value"]) <= 0
             ))
-            or (order.order_status == "OPEN" and Decimal(executed["value"]) != 0)
-            or (order.order_status == "PARTIALLY_EXECUTED" and Decimal(executed["value"]) <= 0)
+            or (order.order_status == "OPEN"
+                and (executed is None or Decimal(executed["value"]) != 0))
+            or (order.order_status == "PARTIALLY_EXECUTED"
+                and (executed is None or Decimal(executed["value"]) <= 0))
             or (order.order_status in TERMINAL_ORDER_STATUSES and open_quantity is not None
                 and Decimal(open_quantity["value"]) != 0)
         ):
             raise ValueError("Inconsistent order detail status")
 
-        complete = order.executions is not None
+        complete = order.executions is not None and executed is not None
         execution_rows = None
         if order.executions is not None:
             execution_rows = []
@@ -287,14 +297,14 @@ class SyncService:
                 fill_quantity = amount(execution.executed_quantity)
                 price = amount(execution.execution_price)
                 if (
-                    not fill_quantity or fill_quantity["unit"] != executed["unit"]
+                    not fill_quantity or fill_quantity["unit"] != quantity["unit"]
                     or Decimal(fill_quantity["value"]) <= 0 or not price
                     or not execution.execution_timestamp
                     or execution.execution_status not in {"EXECUTED", "SETTLED"}
                     or (not execution.execution_id and execution.execution_number is None)
                 ):
                     complete = False
-                if fill_quantity and fill_quantity["unit"] == executed["unit"]:
+                if fill_quantity and fill_quantity["unit"] == quantity["unit"]:
                     total += Decimal(fill_quantity["value"])
                 execution_rows.append({
                     "execution_id": execution.execution_id,
@@ -305,7 +315,7 @@ class SyncService:
                     "execution_timestamp": execution.execution_timestamp,
                     "fees": None,
                 })
-            if total != Decimal(executed["value"]):
+            if executed is None or total != Decimal(executed["value"]):
                 complete = False
             keys = [
                 ("id", row["execution_id"]) if row["execution_id"]

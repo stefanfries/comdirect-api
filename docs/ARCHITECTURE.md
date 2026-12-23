@@ -640,7 +640,8 @@ _repo = MongoRepo(
 - The API documentation describes `paging.index` and `paging.matches` but does **not** document
   order-book paging request parameters. Only a response with index zero, an explicit `values`
   array, and `matches == len(values)` is accepted. A truncated page fails rather than becoming an
-  empty or partial success. Live support for paging, consistency during concurrent order changes,
+  empty or partial success. In one live probe, `paging-first=1` and `paging-count=1` were ignored;
+  supported pagination remains unverified. Consistency during concurrent order changes
   and combination-order response shapes have not been verified. Missing quantities other than
   the documented `OPEN` executed-quantity case above fail the attempt.
 - A failed API request is recorded where MongoDB is available and the depot is known. Authentication,
@@ -697,6 +698,9 @@ per observed broker order:
 
 Amount values are decimal strings with broker units; optional amounts and execution fields may be
 null. `executions` is null when no details have ever been observed, or an array of observed fills.
+For a cancelled or expired order, a missing executed quantity is stored as null and the order is
+marked incomplete; known fills are retained. The fill-sync attempt is marked `failed` and the
+full sync reports failure.
 Fees are explicitly unavailable and are never inferred. `execution_timestamp` is copied verbatim:
 the bundled documentation calls it an order-entry timestamp, so its exact fill-time meaning is not
 verified. No transaction booking date is substituted.
@@ -731,7 +735,8 @@ Optimistic revisions and attempt ordering protect against concurrent older write
 do not append duplicate fills. `last_synced_at` advances only on a complete order refresh.
 
 **Live verification is still required.** The German documentation references execution statuses in
-its aggregate rule, but the bundled Swagger `Execution` schema does not define `executionStatus`;
+its aggregate rule, but the [official Swagger `Execution` schema](https://www.comdirect.de/cms/media/comdirect_rest_api_swagger.json)
+does not define `executionStatus`;
 if the broker omits it, filled orders remain incomplete even if other fields are present. The
 documentation's example also has a null execution timestamp. The order-list history window,
 pagination parameters, default execution inclusion, whether detail responses contain all fills,
@@ -739,7 +744,9 @@ and fee semantics are not verified. The sync rejects truncated lists and unresol
 rather than claiming a complete feed. It can only backfill terminal orders that the broker actually
 returns; `complete` does not prove complete historical coverage. A live read-only check confirmed
 that an `OPEN` order can omit `executedQuantity` and return an empty executions array. Other
-execution and history cases, and a complete live fill sync, remain unverified.
+execution and history cases, and a complete live fill sync, remain unverified. A separate live
+`CANCELLED_USER` response omitted executed and open quantities and returned an empty execution
+array; that observation does not establish that an empty list is authoritative.
 
 #### `transactions` — Insert-only, idempotent
 
