@@ -577,6 +577,73 @@ _repo = MongoRepo(
 - `purchase_price_at_entry` is derived from the first BUY/TRANSFER_IN of the **current holding period** (after the position last returned to zero or below).
 - `held_since_date` is derived from transaction history and may be `null` if the configured lookback does not reach the current entry transaction; however, an already stored value is retained when quantity is unchanged.
 
+#### `depot_order_snapshots` — One atomic document per attempt
+
+```json
+{
+  "_id": "<MongoDB ObjectId>",
+  "account_name": "depot11",
+  "display_name": null,
+  "account_id": "<depot default settlement account UUID, or null on failure>",
+  "depot_id": "<depot UUID>",
+  "sync_started_at": "<UTC BSON datetime>",
+  "sync_completed_at": "<UTC BSON datetime, or null while in progress>",
+  "status": "complete",
+  "error_code": null,
+  "orders": [
+    {
+      "order_id": "<broker order ID>",
+      "status": "PARTIALLY_EXECUTED",
+      "side": "BUY",
+      "isin": "DE000A1C34X7",
+      "wkn": "A1C34X",
+      "requested_quantity": { "value": "10", "unit": "XXC" },
+      "executed_quantity": { "value": "3", "unit": "XXC" },
+      "open_quantity": { "value": "7", "unit": "XXC" }
+    }
+  ]
+}
+```
+
+- Query the **latest attempt**, not the latest successful attempt:
+  `find_one({"account_name": name, "depot_id": depot_id}, sort=[("sync_started_at", -1), ("_id", -1)])`.
+  The index follows this key. No document means no recorded attempt. Accept the book only when
+  `status == "complete"` and `orders` is an array; `orders: []` is a successfully empty book.
+  `status == "failed"` has `orders: null` and `error_code: "order_sync_failed"`;
+  `status == "in_progress"` has `orders: null`, `error_code: null`, and a null completion time.
+  An interrupted process or a failed database finalization can leave `in_progress` indefinitely.
+  Do not silently fall back to an older complete attempt.
+- A new `in_progress` document is inserted before the broker request. Completion changes status,
+  completion time and the entire order array together in one atomic MongoDB document update.
+  Attempts are retained. The timestamps reflect the sync process's UTC clock, not the broker's
+  order time; concurrent workers require synchronized clocks. There is deliberately **no maximum
+  snapshot age**: display both times and trigger another sync after changing or placing orders.
+- `account_name` is the configured login key; `account_id` is the depot's **default** settlement
+  account UUID, not necessarily an individual order's settlement account. Each order is kept
+  separate, even when instruments match; no underlying is inferred. All active securities orders
+  are included, not only warrants. ISIN or WKN may be null, but at least one must be available.
+  Values are decimal strings with broker-provided units; no missing quantity is assumed to be zero.
+  Requested, executed and open values come directly from the order, not a reconstruction from fills.
+- The sync requests all statuses and instrument details. It includes `PENDING`, `OPEN`,
+  `PARTIALLY_EXECUTED` and `WAITING`; known terminal statuses are excluded. `UNKNOWN`, unfamiliar
+  statuses, missing or duplicate order IDs, missing instrument identifiers or quantities,
+  inconsistent quantities, and combination orders or suborders fail the entire attempt. The
+  documented `PARTIALLY_EXECUTED` status requires both executed and open quantities above zero.
+  Combination-order legs cannot currently be interpreted safely and are not flattened.
+- The API documentation describes `paging.index` and `paging.matches` but does **not** document
+  order-book paging request parameters. Only a response with index zero, an explicit `values`
+  array, and `matches == len(values)` is accepted. A truncated page fails rather than becoming an
+  empty or partial success. Live support for paging, consistency during concurrent order changes,
+  the presence of zero-valued quantity fields, and combination-order response shapes have not
+  been verified. In particular, if the broker omits a quantity even for an unfilled order, the
+  attempt fails until its semantics can be verified.
+- A failed API request is recorded where MongoDB is available and the depot is known. Authentication,
+  depot discovery, a truncated depot list, or MongoDB failure can prevent any attempt from being
+  recorded; consumers must also check the overall sync outcome and cannot infer that an old
+  document reflects a later run. A missing depot ID cannot be recorded per depot. Full-sync order
+  failures are surfaced as errors; existing balance, position and transaction sync behavior is
+  otherwise preserved.
+
 #### `transactions` — Insert-only, idempotent
 
 ```json
@@ -613,6 +680,7 @@ _repo = MongoRepo(
 | ---------- | ----------- | -------------- |
 | `account_balances` | Insert on booked-balance value or available-cash value/currency change, or missing available-cash field | Touch `last_synced_at` only |
 | `depot_snapshots` | Insert new full-depot snapshot | Touch `last_synced_at` only |
+| `depot_order_snapshots` | Insert an attempt and atomically finalize its complete book or failure | Insert a new attempt |
 | `transactions` | Insert | Skip (idempotent) |
 
 ### Recent Changes

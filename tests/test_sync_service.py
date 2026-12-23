@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from comdirect_api.models.orders import Orders
 from functions.sync.mongo_repo import MongoRepo, _date_to_datetime, _decimal_to_str
 from functions.sync.sync_service import SyncService
 
@@ -641,3 +642,248 @@ def test_date_to_datetime_converts_to_midnight_utc():
     assert result.hour == 0
     assert result.minute == 0
     assert result.tzinfo == UTC
+
+
+def _order(order_id="ORDER1", **changes):
+    data = {
+        "orderId": order_id,
+        "depotId": "DEPOT1",
+        "orderStatus": "OPEN",
+        "orderType": "LIMIT",
+        "side": "BUY",
+        "instrument": {"isin": "DE000A1C34X7", "wkn": "A1C34X"},
+        "quantity": {"value": "10", "unit": "XXC"},
+        "executedQuantity": {"value": "0", "unit": "XXC"},
+        "openQuantity": {"value": "10", "unit": "XXC"},
+    }
+    data.update(changes)
+    return data
+
+
+def _orders(*values, matches=None, index=0):
+    return Orders(paging={"index": index, "matches": len(values) if matches is None else matches},
+                  values=list(values))
+
+
+@pytest.mark.asyncio
+async def test_order_snapshot_empty_is_complete():
+    client, repo = AsyncMock(), AsyncMock()
+    client.get_depot_orders.return_value = _orders()
+    repo.start_order_snapshot.return_value = "attempt"
+
+    result = await SyncService(client, repo, "test").sync_depot_orders("DEPOT1", "ACC1")
+
+    assert result == {"status": "complete", "order_count": 0}
+    client.get_depot_orders.assert_awaited_once_with(depot_id="DEPOT1", with_attr="instrument")
+    repo.start_order_snapshot.assert_awaited_once_with("test", None, "ACC1", "DEPOT1")
+    repo.finish_order_snapshot.assert_awaited_once_with("attempt", "complete", [], None)
+
+
+@pytest.mark.asyncio
+async def test_order_snapshot_preserves_split_orders_and_partial_fills():
+    client, repo = AsyncMock(), AsyncMock()
+    partial = _order(
+        "ORDER2",
+        orderStatus="PARTIALLY_EXECUTED",
+        executedQuantity={"value": "3", "unit": "XXC"},
+        openQuantity={"value": "7", "unit": "XXC"},
+    )
+    terminal = _order(
+        "ORDER3", orderStatus="EXECUTED", openQuantity={"value": "0", "unit": "XXC"}
+    )
+    client.get_depot_orders.return_value = _orders(_order(), partial, terminal)
+    repo.start_order_snapshot.return_value = "attempt"
+
+    await SyncService(client, repo, "test").sync_depot_orders("DEPOT1", "ACC1")
+
+    snapshot = repo.finish_order_snapshot.await_args.args[2]
+    assert [order["order_id"] for order in snapshot] == ["ORDER1", "ORDER2"]
+    assert snapshot[1] == {
+        "order_id": "ORDER2",
+        "status": "PARTIALLY_EXECUTED",
+        "side": "BUY",
+        "isin": "DE000A1C34X7",
+        "wkn": "A1C34X",
+        "requested_quantity": {"value": "10", "unit": "XXC"},
+        "executed_quantity": {"value": "3", "unit": "XXC"},
+        "open_quantity": {"value": "7", "unit": "XXC"},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        _orders(_order(), matches=2),
+        _orders(_order(), index=1),
+        Orders(paging={"index": 0, "matches": 0}),
+        Orders(values=[]),
+        _orders(_order(orderStatus="UNKNOWN")),
+        _orders(_order(orderStatus="NEW_STATUS")),
+        _orders(_order(order_id="")),
+        _orders(_order(), _order()),
+        _orders(_order(instrument=None, instrumentId="uuid")),
+        _orders(_order(instrument={"isin": " "}, instrumentId="uuid")),
+        _orders(_order(executedQuantity=None)),
+        _orders(_order(orderStatus="PARTIALLY_EXECUTED")),
+        _orders(_order(orderStatus="OPEN", executedQuantity={"value": "1", "unit": "XXC"})),
+        _orders(_order(orderStatus="EXECUTED")),
+        _orders(_order(orderType="ONE_CANCELS_OTHER")),
+        _orders(_order(subOrders=[_order("LEG")])),
+    ],
+)
+async def test_order_snapshot_rejects_incomplete_or_ambiguous_responses(response):
+    client, repo = AsyncMock(), AsyncMock()
+    client.get_depot_orders.return_value = response
+    repo.start_order_snapshot.return_value = "attempt"
+
+    with pytest.raises(ValueError):
+        await SyncService(client, repo, "test").sync_depot_orders("DEPOT1", "ACC1")
+
+    repo.finish_order_snapshot.assert_awaited_once_with(
+        "attempt", "failed", None, "order_sync_failed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_order_snapshot_records_request_and_missing_account_failures():
+    client, repo = AsyncMock(), AsyncMock()
+    repo.start_order_snapshot.return_value = "attempt"
+    client.get_depot_orders.side_effect = RuntimeError("request failed")
+    service = SyncService(client, repo, "test")
+
+    with pytest.raises(RuntimeError, match="request failed"):
+        await service.sync_depot_orders("DEPOT1", "ACC1")
+    with pytest.raises(ValueError, match="settlement account"):
+        await service.sync_depot_orders("DEPOT1", None)
+    assert repo.finish_order_snapshot.await_count == 2
+    assert all(call.args[1:] == ("failed", None, "order_sync_failed")
+               for call in repo.finish_order_snapshot.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_order_snapshot_accepts_recognizable_instrument_id():
+    client, repo = AsyncMock(), AsyncMock()
+    client.get_depot_orders.return_value = _orders(
+        _order(instrument=None, instrumentId="DE000A1C34X7")
+    )
+    await SyncService(client, repo, "test").sync_depot_orders("DEPOT1", "ACC1")
+    order = repo.finish_order_snapshot.await_args.args[2][0]
+    assert order["isin"] == "DE000A1C34X7"
+    assert order["wkn"] is None
+
+
+@pytest.mark.asyncio
+async def test_order_snapshot_mongo_attempt_and_atomic_finalization():
+    repo = MongoRepo.__new__(MongoRepo)
+    collection = AsyncMock()
+    repo._db = {"depot_order_snapshots": collection}
+    collection.insert_one.return_value.inserted_id = "attempt"
+    collection.update_one.return_value.matched_count = 1
+
+    attempt = await repo.start_order_snapshot("test", None, "ACC1", "DEPOT1")
+    await repo.finish_order_snapshot(attempt, "complete", [], None)
+
+    document = collection.insert_one.await_args.args[0]
+    assert document["status"] == "in_progress"
+    assert document["orders"] is None
+    assert document["sync_started_at"].tzinfo == UTC
+    query, update = collection.update_one.await_args.args
+    assert query == {"_id": "attempt", "status": "in_progress"}
+    assert update["$set"]["status"] == "complete"
+    assert update["$set"]["orders"] == []
+    assert update["$set"]["sync_completed_at"].tzinfo == UTC
+    collection.update_one.return_value.matched_count = 0
+    with pytest.raises(RuntimeError, match="could not be finalized"):
+        await repo.finish_order_snapshot(attempt, "complete", [], None)
+
+
+@pytest.mark.asyncio
+async def test_order_snapshot_surfaces_mongo_finalization_failure():
+    client, repo = AsyncMock(), AsyncMock()
+    client.get_depot_orders.return_value = _orders()
+    repo.finish_order_snapshot.side_effect = RuntimeError("database unavailable")
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        await SyncService(client, repo, "test").sync_depot_orders("DEPOT1", "ACC1")
+
+
+@pytest.mark.asyncio
+async def test_full_sync_reports_order_failure_after_existing_depot_work():
+    client, repo = AsyncMock(), AsyncMock()
+    depot = MagicMock(depot_id="DEPOT1", default_settlement_account_id="ACC1")
+    client.get_account_depots.return_value = MagicMock(
+        values=[depot], paging=MagicMock(index=0, matches=1)
+    )
+    client.get_account_balances.return_value = MagicMock(values=[])
+    client.get_depot_orders.side_effect = RuntimeError("request failed")
+    client.get_depot_transactions.return_value = MagicMock(
+        values=[], paging={"index": 0, "matches": 0}
+    )
+    client.get_depot_positions.return_value = MagicMock(values=[])
+    repo.get_latest_depot_snapshot.return_value = None
+
+    with pytest.raises(RuntimeError, match="order syncs failed"):
+        await SyncService(client, repo, "test").run_full_sync()
+
+    repo.finish_order_snapshot.assert_awaited_once()
+    assert repo.finish_order_snapshot.await_args.args[1] == "failed"
+    repo.insert_depot_snapshot.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_full_sync_includes_order_snapshot_result():
+    client, repo = AsyncMock(), AsyncMock()
+    client.get_account_depots.return_value = MagicMock(
+        values=[MagicMock(depot_id="DEPOT1", default_settlement_account_id="ACC1")],
+        paging=MagicMock(index=0, matches=1),
+    )
+    client.get_account_balances.return_value = MagicMock(values=[])
+    client.get_depot_orders.return_value = _orders()
+    client.get_depot_transactions.return_value = MagicMock(
+        values=[], paging={"index": 0, "matches": 0}
+    )
+    client.get_depot_positions.return_value = MagicMock(values=[])
+    repo.get_latest_depot_snapshot.return_value = None
+
+    result = await SyncService(client, repo, "test").run_full_sync()
+
+    assert result["depots"][0]["orders"] == {"status": "complete", "order_count": 0}
+
+
+@pytest.mark.asyncio
+async def test_full_sync_attempts_all_depot_order_books_before_other_depot_work():
+    client, repo = AsyncMock(), AsyncMock()
+    depots = [
+        MagicMock(depot_id="DEPOT1", default_settlement_account_id="ACC1"),
+        MagicMock(depot_id="DEPOT2", default_settlement_account_id="ACC2"),
+    ]
+    client.get_account_depots.return_value = MagicMock(
+        values=depots, paging=MagicMock(index=0, matches=2)
+    )
+    client.get_account_balances.return_value = MagicMock(values=[])
+    client.get_depot_orders.return_value = _orders()
+    client.get_depot_transactions.side_effect = RuntimeError("transactions failed")
+
+    with pytest.raises(RuntimeError, match="transactions failed"):
+        await SyncService(client, repo, "test").run_full_sync()
+
+    assert client.get_depot_orders.await_count == 2
+    assert repo.finish_order_snapshot.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_full_sync_attempts_orders_even_if_balance_sync_fails():
+    client, repo = AsyncMock(), AsyncMock()
+    client.get_account_balances.side_effect = RuntimeError("balances failed")
+    client.get_account_depots.return_value = MagicMock(
+        values=[MagicMock(depot_id="DEPOT1", default_settlement_account_id="ACC1")],
+        paging=MagicMock(index=0, matches=1),
+    )
+    client.get_depot_orders.return_value = _orders()
+
+    with pytest.raises(RuntimeError, match="balances failed"):
+        await SyncService(client, repo, "test").run_full_sync()
+
+    repo.finish_order_snapshot.assert_awaited_once()
+    client.get_depot_transactions.assert_not_awaited()

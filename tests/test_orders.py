@@ -27,6 +27,7 @@ SAMPLE_ORDER = {
     "orderStatus": "OPEN",
     "side": "BUY",
     "instrumentId": "DE0005428007",
+    "instrument": {"isin": "DE0005428007", "wkn": "542800"},
     "venueId": "venue_uuid_001",
     "quantity": {"value": "10", "unit": "XXC"},
     "openQuantity": {"value": "10", "unit": "XXC"},
@@ -75,6 +76,8 @@ async def test_get_depot_orders_success(client_instance):
         assert order.order_type == "LIMIT"
         assert order.order_status == "OPEN"
         assert order.side == "BUY"
+        assert order.instrument.isin == "DE0005428007"
+        assert order.instrument.wkn == "542800"
         assert order.limit.value == Decimal("50.00")
         assert order.limit.unit == "EUR"
 

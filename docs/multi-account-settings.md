@@ -107,6 +107,7 @@ results = await asyncio.gather(*[s.run_full_sync() for s in services])
 ### Rate limit handling
 
 Comdirect throttles brokerage endpoints under parallel load. `sync_depot_positions` and `sync_depot_transactions` in `sync_service.py` retry on HTTP 429 up to 3 times with exponential backoff (2s → 4s → 8s).
+Order-book requests are not retried; a failure is recorded as a failed order snapshot when possible.
 
 ### GitHub Actions secrets
 
@@ -156,9 +157,20 @@ Downstream applications should select the latest snapshot by `account_id` and
 unknown, not zero. Sync runs are snapshots, not a continuously updated cash feed.
 See [collection details](ARCHITECTURE.md#mongodb-collections).
 
+## Depot Order Snapshots
+
+Each depot in a complete depot list gets its own order-book attempt under the configured `account_name`.
+Consumers must select the latest attempt for both `account_name` and `depot_id`, and only use
+it when its status is `complete`. A complete empty array means no active orders; failed,
+in-progress, or missing attempts do not. Check the overall sync outcome as failures before depot
+discovery or MongoDB writes can prevent an attempt from being recorded.
+
+Snapshots have no automatic expiry. Trigger a new sync after placing or changing orders and
+display the sync timestamps. See the [full order snapshot contract](ARCHITECTURE.md#depot_order_snapshots--one-atomic-document-per-attempt).
+
 ## Notes
 
 - Each account triggers a separate push TAN approval on the Comdirect mobile app.
-- `display_name` is stored in every document in `account_balances`, `depot_snapshots`, and `transactions` collections, making it easy to filter/display data per account in dashboards.
+- `display_name` is stored in every document in `account_balances`, `depot_snapshots`, `depot_order_snapshots`, and `transactions` collections, making it easy to filter/display data per account in dashboards.
 - For local runs, set `DEPOT_TRANSACTIONS_LOOKBACK_DAYS` (default: `365`) to tune how reliably entry date/entry price can be derived for long-held positions.
 - Idempotent transaction inserts skip documents with the same `transaction_id` — if `display_name` is added later, run a one-off backfill using `update_many({"account_name": ..., "display_name": None}, {"$set": {"display_name": ...}})`.

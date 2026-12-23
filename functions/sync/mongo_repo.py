@@ -38,10 +38,47 @@ class MongoRepo:
         await self._db["depot_snapshots"].create_index(
             [("depot_id", ASCENDING), ("recorded_at", DESCENDING)]
         )
+        await self._db["depot_order_snapshots"].create_index(
+            [("account_name", ASCENDING), ("depot_id", ASCENDING),
+             ("sync_started_at", DESCENDING), ("_id", DESCENDING)]
+        )
         await self._db["transactions"].create_index("transaction_id", unique=True)
 
     async def close(self) -> None:
         await self._client.aclose()
+
+    async def start_order_snapshot(
+        self, account_name: str, display_name: str | None, account_id: str | None, depot_id: str
+    ):
+        """Record an attempt before contacting the broker."""
+        result = await self._db["depot_order_snapshots"].insert_one({
+            "account_name": account_name,
+            "display_name": display_name,
+            "account_id": account_id,
+            "depot_id": depot_id,
+            "sync_started_at": _now(),
+            "sync_completed_at": None,
+            "status": "in_progress",
+            "orders": None,
+            "error_code": None,
+        })
+        return result.inserted_id
+
+    async def finish_order_snapshot(
+        self, snapshot_id, status: str, orders: list[dict] | None, error_code: str | None
+    ) -> None:
+        """Publish the outcome and entire order book in one atomic document update."""
+        result = await self._db["depot_order_snapshots"].update_one(
+            {"_id": snapshot_id, "status": "in_progress"},
+            {"$set": {
+                "sync_completed_at": _now(),
+                "status": status,
+                "orders": orders,
+                "error_code": error_code,
+            }},
+        )
+        if result.matched_count != 1:
+            raise RuntimeError("Order snapshot attempt could not be finalized")
 
     # ------------------------------------------------------------------
     # account_balances — insert-only time series

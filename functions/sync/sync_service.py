@@ -2,15 +2,23 @@
 
 import asyncio
 import logging
+import re
 from datetime import date, datetime
 from decimal import Decimal
 
 import httpx
 
 from comdirect_api.client import ComdirectClient
+from comdirect_api.models.orders import Order, Orders
 from functions.sync.mongo_repo import MongoRepo
 
 logger = logging.getLogger(__name__)
+
+ACTIVE_ORDER_STATUSES = {"PENDING", "OPEN", "PARTIALLY_EXECUTED", "WAITING"}
+TERMINAL_ORDER_STATUSES = {
+    "EXECUTED", "SETTLED", "CANCELLED_USER", "EXPIRED",
+    "CANCELLED_SYSTEM", "CANCELLED_TRADE",
+}
 
 
 class SyncService:
@@ -44,6 +52,115 @@ class SyncService:
         self._account_name = account_name
         self._display_name = display_name
         self._depot_transactions_lookback = depot_transactions_lookback
+
+    @staticmethod
+    def _order_book(orders: Orders, depot_id: str) -> list[dict]:
+        """Validate completeness before exposing any order as a snapshot."""
+        paging = orders.paging
+        if (
+            "values" not in orders.model_fields_set
+            or not isinstance(paging, dict)
+            or type(paging.get("index")) is not int
+            or type(paging.get("matches")) is not int
+            or paging["index"] != 0
+            or paging["matches"] != len(orders.values)
+        ):
+            raise ValueError("Incomplete order-book response")
+
+        result = []
+        seen: set[str] = set()
+        for order in orders.values:
+            if not order.order_id or not order.order_id.strip() or order.order_id in seen:
+                raise ValueError("Missing or duplicate order identifier")
+            seen.add(order.order_id)
+            if order.depot_id and order.depot_id != depot_id:
+                raise ValueError("Order belongs to a different depot")
+            if order.sub_orders or order.order_type in {"ONE_CANCELS_OTHER", "NEXT_ORDER"}:
+                raise ValueError("Combination order cannot be resolved safely")
+            if order.order_status in TERMINAL_ORDER_STATUSES:
+                if (
+                    order.open_quantity is not None
+                    and (order.open_quantity.value is None
+                         or not order.open_quantity.value.is_finite()
+                         or order.open_quantity.value != 0)
+                ):
+                    raise ValueError("Terminal order has inconsistent open quantity")
+                continue
+            if order.order_status not in ACTIVE_ORDER_STATUSES:
+                raise ValueError("Unrecognized or ambiguous order status")
+            result.append(SyncService._active_order(order))
+        return result
+
+    @staticmethod
+    def _active_order(order: Order) -> dict:
+        if order.side not in {"BUY", "SELL"}:
+            raise ValueError("Missing or unrecognized order side")
+        isin = (order.instrument.isin or "").strip() if order.instrument else ""
+        wkn = (order.instrument.wkn or "").strip() if order.instrument else ""
+        if (
+            (isin and not re.fullmatch(r"[A-Z]{2}[A-Z0-9]{9}[0-9]", isin))
+            or (wkn and not re.fullmatch(r"[A-Z0-9]{6}", wkn))
+        ):
+            raise ValueError("Invalid order instrument identifier")
+        instrument_id = order.instrument_id or ""
+        if not isin and re.fullmatch(r"[A-Z]{2}[A-Z0-9]{9}[0-9]", instrument_id):
+            isin = instrument_id
+        if not wkn and re.fullmatch(r"[A-Z0-9]{6}", instrument_id):
+            wkn = instrument_id
+        if not (isin or wkn):
+            raise ValueError("Missing order instrument identifier")
+
+        amounts = (order.quantity, order.executed_quantity, order.open_quantity)
+        if any(
+            amount is None or amount.value is None or not amount.value.is_finite()
+            or amount.value < 0 or not amount.unit
+            for amount in amounts
+        ):
+            raise ValueError("Missing or invalid order quantities")
+        requested, executed, open_quantity = amounts
+        if (
+            requested.value <= 0
+            or len({amount.unit for amount in amounts}) != 1
+            or (order.order_status in {"OPEN", "PARTIALLY_EXECUTED"}
+                and open_quantity.value <= 0)
+            or (order.order_status == "PARTIALLY_EXECUTED" and executed.value <= 0)
+            or (order.order_status == "OPEN" and executed.value != 0)
+        ):
+            raise ValueError("Inconsistent order quantities")
+
+        def amount_dict(amount):
+            return {"value": str(amount.value), "unit": amount.unit}
+
+        return {
+            "order_id": order.order_id,
+            "status": order.order_status,
+            "side": order.side,
+            "isin": isin or None,
+            "wkn": wkn or None,
+            "requested_quantity": amount_dict(requested),
+            "executed_quantity": amount_dict(executed),
+            "open_quantity": amount_dict(open_quantity),
+        }
+
+    async def sync_depot_orders(self, depot_id: str, account_id: str | None) -> dict:
+        snapshot_id = await self._repo.start_order_snapshot(
+            self._account_name, self._display_name, account_id, depot_id
+        )
+        try:
+            if not account_id or not account_id.strip():
+                raise ValueError("Missing settlement account identifier")
+            orders = await self._client.get_depot_orders(depot_id=depot_id, with_attr="instrument")
+            snapshot = self._order_book(orders, depot_id)
+        except Exception:
+            try:
+                await self._repo.finish_order_snapshot(
+                    snapshot_id, "failed", None, "order_sync_failed"
+                )
+            except Exception:
+                logger.exception("Could not record order sync failure for depot %s", depot_id)
+            raise
+        await self._repo.finish_order_snapshot(snapshot_id, "complete", snapshot, None)
+        return {"status": "complete", "order_count": len(snapshot)}
 
     @staticmethod
     def _extract_instrument_identifiers(txn) -> tuple[str | None, str | None]:
@@ -491,13 +608,39 @@ class SyncService:
         return {"inserted": inserted, "skipped": skipped}
 
     async def run_full_sync(self) -> dict:
-        """Run a complete sync: balances + all depots (positions + transactions)."""
+        """Run a complete sync: balances and each depot's orders, positions and transactions."""
         result: dict = {"account_balances": {}, "depots": []}
 
-        result["account_balances"] = await self.sync_account_balances()
+        balance_failure = None
+        try:
+            result["account_balances"] = await self.sync_account_balances()
+        except Exception as exc:
+            balance_failure = exc
+            logger.error("Account balance sync failed: %s", type(exc).__name__)
 
         depots = await self._client.get_account_depots()
+        if depots.paging.index != 0 or depots.paging.matches != len(depots.values):
+            raise ValueError("Incomplete depot list")
+        order_failures = []
+        order_results = []
         for depot in depots.values:
+            depot_id = depot.depot_id
+            try:
+                if not depot_id:
+                    raise ValueError("Missing depot identifier")
+                orders_result = await self.sync_depot_orders(
+                    depot_id, depot.default_settlement_account_id
+                )
+            except Exception as exc:
+                logger.error("Order sync failed for depot %s: %s", depot_id, type(exc).__name__)
+                order_failures.append(exc)
+                orders_result = {"status": "failed"}
+            order_results.append(orders_result)
+
+        if balance_failure is not None:
+            raise balance_failure
+
+        for depot, orders_result in zip(depots.values, order_results):
             depot_id = depot.depot_id
             depot_transactions = await self._fetch_depot_transactions_with_retry(
                 depot_id=depot_id,
@@ -513,6 +656,7 @@ class SyncService:
             )
             result["depots"].append({
                 "depot_id": depot_id,
+                "orders": orders_result,
                 "positions": positions_result,
                 "transactions": transactions_result,
             })
@@ -523,4 +667,6 @@ class SyncService:
                 transactions_result["inserted"],
             )
 
+        if order_failures:
+            raise RuntimeError("One or more depot order syncs failed") from order_failures[0]
         return result

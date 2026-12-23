@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .base import AmountValue, ComdirectBaseModel
+from .instruments import Instrument
 
 
 class PercentageValue(ComdirectBaseModel):
@@ -35,6 +36,7 @@ class Order(ComdirectBaseModel):
     sub_orders: list[Order] | None = None
     side: str | None = None
     instrument_id: str | None = None
+    instrument: Instrument | None = None
     quote_id: str | None = None
     venue_id: str | None = None
     quantity: AmountValue | None = None
