@@ -7,10 +7,12 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import httpx
+from bson import ObjectId
 
 from comdirect_api.client import ComdirectClient
 from comdirect_api.models.base import AmountValue
 from comdirect_api.models.orders import Order, Orders
+from comdirect_api.settings import AccountSettings
 from functions.sync.mongo_repo import MongoRepo
 
 logger = logging.getLogger(__name__)
@@ -20,6 +22,57 @@ TERMINAL_ORDER_STATUSES = {
     "EXECUTED", "SETTLED", "CANCELLED_USER", "EXPIRED",
     "CANCELLED_SYSTEM", "CANCELLED_TRADE",
 }
+
+
+async def run_account_syncs(
+    repo: MongoRepo, accounts: dict[str, AccountSettings], lookback: str
+) -> dict:
+    """Record all selected accounts before sequential authentication and parallel sync."""
+    run_ids = {name: await repo.start_account_sync(name) for name in accounts}
+    clients: dict[str, ComdirectClient] = {}
+    try:
+        for name, account in accounts.items():
+            logger.info("Authenticating %s — approve push TAN on your phone...", name)
+            clients[name] = await ComdirectClient.create(
+                zugangsnummer=account.zugangsnummer.get_secret_value(),
+                pin=account.pin.get_secret_value(),
+            )
+    except Exception:
+        for account_name, run_id in run_ids.items():
+            code = "authentication_failed" if account_name == name else "sync_aborted"
+            try:
+                await repo.finish_account_sync(run_id, "failed", code)
+            except Exception as exc:
+                logger.error("Could not finalize account sync: %s", type(exc).__name__)
+        raise
+
+    async def sync_one(name: str, client: ComdirectClient) -> dict:
+        run_id = run_ids[name]
+        try:
+            result = await SyncService(
+                client,
+                repo,
+                account_name=name,
+                display_name=accounts[name].display_name,
+                depot_transactions_lookback=lookback,
+                run_id=run_id,
+            ).run_full_sync()
+        except Exception:
+            try:
+                await repo.finish_account_sync(run_id, "failed", "sync_failed")
+            except Exception as exc:
+                logger.error("Could not finalize account sync: %s", type(exc).__name__)
+            raise
+        await repo.finish_account_sync(run_id, "complete", None)
+        return result
+
+    results = await asyncio.gather(
+        *(sync_one(name, client) for name, client in clients.items()), return_exceptions=True
+    )
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    return dict(zip(clients, results))
 
 
 class SyncService:
@@ -47,12 +100,14 @@ class SyncService:
         account_name: str,
         display_name: str | None = None,
         depot_transactions_lookback: str = "-3650d",
+        run_id: ObjectId | None = None,
     ) -> None:
         self._client = client
         self._repo = repo
         self._account_name = account_name
         self._display_name = display_name
         self._depot_transactions_lookback = depot_transactions_lookback
+        self._run_id = run_id
 
     @staticmethod
     def _validate_order_list(orders: Orders, depot_id: str) -> None:
@@ -209,7 +264,7 @@ class SyncService:
 
     async def sync_depot_orders(self, depot_id: str, account_id: str | None) -> dict:
         snapshot_id = await self._repo.start_order_snapshot(
-            self._account_name, self._display_name, account_id, depot_id
+            self._account_name, self._display_name, account_id, depot_id, self._run_id
         )
         try:
             if not account_id or not account_id.strip():
@@ -364,7 +419,7 @@ class SyncService:
         started_at = datetime.now(UTC)
         started_at = started_at.replace(microsecond=started_at.microsecond // 1000 * 1000)
         attempt_id = await self._repo.start_order_fill_sync(
-            self._account_name, depot_id, started_at
+            self._account_name, depot_id, started_at, self._run_id
         )
         counts = {"discovered": 0, "inserted": 0, "updated": 0, "unchanged": 0, "failed": 0}
         try:
@@ -861,6 +916,13 @@ class SyncService:
         depots = await self._client.get_account_depots()
         if depots.paging.index != 0 or depots.paging.matches != len(depots.values):
             raise ValueError("Incomplete depot list")
+        depot_ids = [depot.depot_id for depot in depots.values]
+        if any(not isinstance(depot_id, str) or not depot_id.strip() for depot_id in depot_ids):
+            raise ValueError("Missing depot identifier")
+        if len(set(depot_ids)) != len(depot_ids):
+            raise ValueError("Duplicate depot identifier")
+        if self._run_id is not None:
+            await self._repo.set_account_sync_depots(self._run_id, depot_ids)
         order_failures = []
         order_results = []
         fill_results = []

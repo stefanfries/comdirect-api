@@ -3,6 +3,7 @@
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
+from bson import ObjectId
 from pymongo import ASCENDING, DESCENDING
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.asynchronous.mongo_client import AsyncMongoClient
@@ -76,6 +77,9 @@ class MongoRepo:
 
     async def initialize(self) -> None:
         """Create indexes. Call once before first use."""
+        await self._db["account_sync_attempts"].create_index(
+            [("account_name", ASCENDING), ("sync_started_at", DESCENDING), ("_id", DESCENDING)]
+        )
         await self._db["account_balances"].create_index(
             [("account_id", ASCENDING), ("recorded_at", DESCENDING)]
         )
@@ -99,8 +103,42 @@ class MongoRepo:
     async def close(self) -> None:
         await self._client.aclose()
 
+    async def start_account_sync(self, account_name: str) -> ObjectId:
+        result = await self._db["account_sync_attempts"].insert_one({
+            "account_name": account_name,
+            "sync_started_at": _now(),
+            "sync_completed_at": None,
+            "status": "in_progress",
+            "depot_ids": None,
+            "error_code": None,
+        })
+        return result.inserted_id
+
+    async def set_account_sync_depots(self, run_id: ObjectId, depot_ids: list[str]) -> None:
+        result = await self._db["account_sync_attempts"].update_one(
+            {"_id": run_id, "status": "in_progress"},
+            {"$set": {"depot_ids": depot_ids}},
+        )
+        if result.matched_count != 1:
+            raise RuntimeError("Account sync attempt could not record depots")
+
+    async def finish_account_sync(
+        self, run_id: ObjectId, status: str, error_code: str | None
+    ) -> None:
+        result = await self._db["account_sync_attempts"].update_one(
+            {"_id": run_id, "status": "in_progress"},
+            {"$set": {
+                "status": status,
+                "sync_completed_at": _now(),
+                "error_code": error_code,
+            }},
+        )
+        if result.matched_count != 1:
+            raise RuntimeError("Account sync attempt could not be finalized")
+
     async def start_order_snapshot(
-        self, account_name: str, display_name: str | None, account_id: str | None, depot_id: str
+        self, account_name: str, display_name: str | None, account_id: str | None, depot_id: str,
+        run_id: ObjectId | None = None,
     ):
         """Record an attempt before contacting the broker."""
         result = await self._db["depot_order_snapshots"].insert_one({
@@ -108,6 +146,7 @@ class MongoRepo:
             "display_name": display_name,
             "account_id": account_id,
             "depot_id": depot_id,
+            "run_id": run_id,
             "sync_started_at": _now(),
             "sync_completed_at": None,
             "status": "in_progress",
@@ -133,11 +172,13 @@ class MongoRepo:
             raise RuntimeError("Order snapshot attempt could not be finalized")
 
     async def start_order_fill_sync(
-        self, account_name: str, depot_id: str, started_at: datetime
+        self, account_name: str, depot_id: str, started_at: datetime,
+        run_id: ObjectId | None = None,
     ):
         result = await self._db["depot_order_fill_syncs"].insert_one({
             "account_name": account_name,
             "depot_id": depot_id,
+            "run_id": run_id,
             "sync_started_at": started_at,
             "sync_completed_at": None,
             "status": "in_progress",

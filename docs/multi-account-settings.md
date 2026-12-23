@@ -82,27 +82,13 @@ class SyncSettings(ClientSettings):
 
 ### `functions/sync/run.py` — loop over accounts
 
-Accounts are synced sequentially (push TAN approval required for each), then all sync calls run in parallel via `asyncio.gather()`. An optional `--accounts` CLI argument (case-insensitive) limits the run to named accounts only:
-
-```python
-for name, account in settings.accounts.items():
-    if accounts_filter and name.lower() not in accounts_filter:
-        continue
-    client = await ComdirectClient.create(
-        zugangsnummer=account.zugangsnummer.get_secret_value(),
-        pin=account.pin.get_secret_value(),
-    )
-    service = SyncService(
-        client,
-        repo,
-        account_name=name,
-        display_name=account.display_name,
-        depot_transactions_lookback=settings.depot_transactions_lookback,
-    )
-    services.append(service)
-
-results = await asyncio.gather(*[s.run_full_sync() for s in services])
-```
+The optional `--accounts` CLI argument selects configured account keys case-insensitively;
+blank selects all. Before authenticating any selected account, the runner inserts an
+`account_sync_attempts` document for each. Authentication is sequential (one push TAN at a
+time), then authenticated accounts sync in parallel. Each account has its own overall run ID.
+If authentication fails, that account is marked `failed` and the other selected accounts are
+marked `failed` with `sync_aborted` when MongoDB is available. If no account matches, no
+attempt is created.
 
 ### Rate limit handling
 
@@ -160,11 +146,19 @@ See [collection details](ARCHITECTURE.md#mongodb-collections).
 
 ## Depot Order Snapshots
 
-Each depot in a complete depot list gets its own order-book attempt under the configured `account_name`.
-Consumers must select the latest attempt for both `account_name` and `depot_id`, and only use
-it when its status is `complete`. A complete empty array means no active orders; failed,
-in-progress, or missing attempts do not. Check the overall sync outcome as failures before depot
-discovery or MongoDB writes can prevent an attempt from being recorded.
+Each depot in a complete depot list gets its own order-book attempt under the configured
+`account_name`. Both the active-order and fill attempts carry the overall account run ID.
+Consumers must first select the latest overall attempt without filtering by status, then verify
+that both latest depot feeds belong to it and are complete. A complete empty order array means
+no active orders; failed, in-progress, or missing attempts do not. Never fall back to an older
+success after a recorded failure or interruption. Follow the
+[overall consumer contract](ARCHITECTURE.md#account_sync_attempts--overall-account-sync-contract-for-alpha-agents)
+for tie handling, concurrency checks, and exact feed validation.
+
+A failure before MongoDB records an attempt, including a MongoDB outage, may leave no evidence
+of a newer run. MongoDB alone cannot establish that no later sync failed. When a later attempt
+is possible or uncertain, an operator must check relevant manual GitHub Actions runs, local or
+legacy invocations, and MongoDB availability; if verification is inconclusive, report unknown.
 
 Snapshots have no automatic expiry. Trigger a new sync after placing or changing orders and
 display the sync timestamps. See the [full order snapshot contract](ARCHITECTURE.md#depot_order_snapshots--one-atomic-document-per-attempt).
@@ -176,6 +170,6 @@ workflow fails; consumers must not interpret the missing quantity as zero.
 ## Notes
 
 - Each account triggers a separate push TAN approval on the Comdirect mobile app.
-- `display_name` is stored in every document in `account_balances`, `depot_snapshots`, `depot_order_snapshots`, `depot_orders`, and `transactions`. Fill-sync attempt documents use `account_name` without `display_name`.
+- `display_name` is stored in every document in `account_balances`, `depot_snapshots`, `depot_order_snapshots`, `depot_orders`, and `transactions`. Overall and fill-sync attempt documents use `account_name` without `display_name`.
 - For local runs, set `DEPOT_TRANSACTIONS_LOOKBACK_DAYS` (default: `365`) to tune how reliably entry date/entry price can be derived for long-held positions.
 - Idempotent transaction inserts skip documents with the same `transaction_id` — if `display_name` is added later, run a one-off backfill using `update_many({"account_name": ..., "display_name": None}, {"$set": {"display_name": ...}})`.

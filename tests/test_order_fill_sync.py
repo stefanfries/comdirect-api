@@ -418,7 +418,7 @@ async def test_mongo_initializes_unique_order_and_attempt_indexes():
     collections = {
         name: AsyncMock() for name in (
             "account_balances", "depot_snapshots", "depot_order_snapshots",
-            "depot_orders", "depot_order_fill_syncs", "transactions",
+            "depot_orders", "depot_order_fill_syncs", "transactions", "account_sync_attempts",
         )
     }
     repo._db = collections

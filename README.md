@@ -196,6 +196,13 @@ uv run python -m functions.sync.run --debug                  # raw Comdirect JSO
 | `--debug` | Enables DEBUG logging, including raw Comdirect depot-transaction payloads. Per-transaction summary lines are logged at INFO level on every run. |
 
 Each account requires its own push TAN approval; authentication runs sequentially, then the syncs run in parallel.
+An overall attempt is recorded for each selected account before authentication. Consumers must
+follow the [overall sync contract](docs/ARCHITECTURE.md#account_sync_attempts--overall-account-sync-contract-for-alpha-agents),
+including feed/run correlation and the manual verification required when a run may not have been
+recorded in MongoDB. A failure before the attempt is recorded or a MongoDB outage may leave no
+evidence of a newer run: MongoDB alone cannot prove that no later sync failed. When the outcome is
+uncertain, an operator must check relevant GitHub Actions and local or legacy invocations and
+MongoDB availability; if verification is inconclusive, treat the state as unknown.
 
 The sync:
 

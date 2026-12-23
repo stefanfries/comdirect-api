@@ -87,6 +87,9 @@ The `_create_validate_session_tan()` method orchestrates a complex 3-part flow:
 - `client.py` - Main client class with all API operations
 - `models/` - Pydantic response models for accounts, brokerage, messages, orders, and reports
 - `utils.py` - Timestamp utility for request IDs
+- `functions/sync/` - Records an overall attempt for each selected account before authentication;
+  associates active-order and fill attempts with that run ID. Follow the consumer contract in
+  `docs/ARCHITECTURE.md`, including the limitation that MongoDB may not record a newer failed run.
 
 ## Commands & Workflows
 

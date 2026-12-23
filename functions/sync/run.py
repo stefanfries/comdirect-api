@@ -17,10 +17,9 @@ import logging
 import sys
 from datetime import date, timedelta
 
-from comdirect_api.client import ComdirectClient
 from functions.sync.mongo_repo import MongoRepo
 from functions.sync.settings import settings
-from functions.sync.sync_service import SyncService
+from functions.sync.sync_service import run_account_syncs
 
 logging.basicConfig(
     level=logging.INFO,
@@ -75,39 +74,15 @@ async def main() -> None:
     await repo.initialize()
 
     try:
-        # --- Sequential authentication (one push TAN approval at a time) ---
-        clients: dict[str, ComdirectClient] = {}
-        for name, account in settings.accounts.items():
-            if selected is not None and name not in selected:
-                logger.info("Skipping %s (not in --accounts filter)", name)
-                continue
-            logger.info("Authenticating %s — approve push TAN on your phone...", name)
-            client = await ComdirectClient.create(
-                zugangsnummer=account.zugangsnummer.get_secret_value(),
-                pin=account.pin.get_secret_value(),
-            )
-            clients[name] = client
-            logger.info("%s authenticated.", name)
-
-        if not clients:
+        accounts = {
+            name: account for name, account in settings.accounts.items()
+            if selected is None or name in selected
+        }
+        if not accounts:
             logger.warning("No accounts matched. Check --accounts filter or .env configuration.")
             return
 
-        # --- Parallel sync (all authenticated clients run concurrently) ---
-        logger.info("Starting parallel sync for: %s", ", ".join(clients))
-        tasks = [
-            SyncService(
-                client,
-                repo,
-                account_name=name,
-                display_name=settings.accounts[name].display_name,
-                depot_transactions_lookback=lookback,
-            ).run_full_sync()
-            for name, client in clients.items()
-        ]
-        results_list = await asyncio.gather(*tasks)
-        result = dict(zip(clients.keys(), results_list))
-
+        result = await run_account_syncs(repo, accounts, lookback)
         print(json.dumps(result, default=str, indent=2))
         logger.info("Sync completed successfully")
     finally:

@@ -6,6 +6,10 @@
   maintains fill-aware order records in `depot_orders`.
 - `depot_order_fill_syncs` records fill-sync attempts and their outcome. Missing or
   ambiguous execution details fail the attempt without deleting known fills.
+- `account_sync_attempts` records one overall attempt per selected account before
+  authentication; active-order and fill attempts carry its run ID. Consumers must
+  validate both feeds against the latest overall attempt and must not fall back after
+  a recorded failure or interruption.
 - A live read-only check confirmed an `OPEN` order can omit `executedQuantity` and
   return an empty execution list. The sync handles this documented zero-execution
   case; the user has since reported a successful GitHub sync.
@@ -15,8 +19,11 @@
 - Order placement, modification, cancellation, and matching orders to Alpha Agents
   executions remain out of scope.
 
-See the [MongoDB contract](ARCHITECTURE.md#mongodb-collections) for schemas,
-consumer checks, and failure handling.
+See the [overall sync contract](ARCHITECTURE.md#account_sync_attempts--overall-account-sync-contract-for-alpha-agents)
+for the exact consumer checks and failure handling. A failure before an attempt is recorded,
+including a MongoDB outage, may leave no evidence of a newer run; when the outcome is uncertain,
+an operator must check relevant workflow and local/legacy invocations and MongoDB availability.
+MongoDB alone cannot prove that no later sync failed.
 
 ## Remaining verification
 

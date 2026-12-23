@@ -675,7 +675,7 @@ async def test_order_snapshot_empty_is_complete():
 
     assert result == {"status": "complete", "order_count": 0}
     client.get_depot_orders.assert_awaited_once_with(depot_id="DEPOT1", with_attr="instrument")
-    repo.start_order_snapshot.assert_awaited_once_with("test", None, "ACC1", "DEPOT1")
+    repo.start_order_snapshot.assert_awaited_once_with("test", None, "ACC1", "DEPOT1", None)
     repo.finish_order_snapshot.assert_awaited_once_with("attempt", "complete", [], None)
 
 

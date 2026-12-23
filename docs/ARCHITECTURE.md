@@ -577,6 +577,88 @@ _repo = MongoRepo(
 - `purchase_price_at_entry` is derived from the first BUY/TRANSFER_IN of the **current holding period** (after the position last returned to zero or below).
 - `held_since_date` is derived from transaction history and may be `null` if the configured lookback does not reach the current entry transaction; however, an already stored value is retained when quantity is unchanged.
 
+#### `account_sync_attempts` — Overall account sync contract for Alpha Agents
+
+The CLI records one document for **each selected configured account**, before authenticating any
+of them. An unmatched account filter records nothing. Authentication remains sequential, followed
+by parallel account syncs. The legacy HTTP entrypoint uses the same lifecycle for all configured
+accounts. Every attempt is retained; `_id` is its unique MongoDB ObjectId and **is the overall
+run ID** (there is a different ID for each account, including accounts in the same invocation):
+
+```json
+{
+  "_id": "<ObjectId: overall run ID>",
+  "account_name": "depot11",
+  "sync_started_at": "<UTC BSON datetime>",
+  "sync_completed_at": "<UTC BSON datetime or null>",
+  "status": "in_progress",
+  "depot_ids": null,
+  "error_code": null
+}
+```
+
+`account_name` is the configured account key, normally lowercase from environment settings.
+`depot_ids` is null until a complete, validated depot list is recorded, then an array of unique
+depot IDs (an empty array means no depots). `complete` is written only after balance, discovery,
+both order feeds, positions and transactions all succeed. `failed` records a completion time
+and a fixed sanitized `error_code`: `authentication_failed` for the account whose authentication
+failed, `sync_aborted` for other selected accounts skipped after that failure, or `sync_failed`
+for a later failure. `in_progress` has a null completion time and error code; cancellation,
+process termination, or a failed MongoDB finalization can leave it indefinitely. No credentials,
+tokens, TAN data, exception messages or broker responses are stored in this record.
+
+**Consumer procedure (fail closed):**
+
+1. For the account key, fetch the two newest `account_sync_attempts` sorted by
+   `[("sync_started_at", -1), ("_id", -1)]` (the corresponding index is installed at startup).
+   For example, with PyMongo:
+   `list(db.account_sync_attempts.find({"account_name": name}).sort([("sync_started_at", -1), ("_id", -1)]).limit(2))`.
+   No record means unknown, not success. If the two newest have equal `sync_started_at`, treat
+   ordering as ambiguous and do not consume either: BSON dates have millisecond precision and
+   ObjectId order cannot establish which concurrent process actually started later. Otherwise
+   select the first attempt regardless of status. Require `status == "complete"`, a completion
+   timestamp, `error_code == null`, and an array of unique nonempty depot ID strings. Never filter for
+   `complete` when selecting, or fall back after failure or interruption.
+2. For **every** discovered depot, fetch the two newest `depot_order_snapshots` for
+   `(account_name, depot_id)` using the same sort, and independently do the same for
+   `depot_order_fill_syncs`. Reject missing attempts, equal newest timestamps within either feed,
+   or any latest attempt whose `run_id` is not the selected overall `_id` or whose status is not
+   `complete`. For the active book also require `orders` to be an array. A complete empty book is
+   `[]`. For fills, require all documented counts to be nonnegative integers and `failed == 0`;
+   query `depot_orders` by `(account_name, depot_id,
+   sync_attempt_id)` with the fill attempt's `_id`; require exactly `counts.discovered` rows and
+   `execution_details_complete == true` on every row. Do not select an older feed for the run when
+   a newer feed exists. Legacy/standalone feed attempts have missing or null `run_id` and cannot
+   establish this contract.
+3. After reading the data, repeat the latest-attempt checks for the overall account and both feeds
+   for every depot, including the timestamp-tie checks. Require the same IDs and complete statuses.
+   If anything changed, disappeared, failed, or is in progress, discard the read and retry later.
+   A complete overall attempt with `depot_ids: []` has no depot feeds to check. These rechecks
+   detect concurrent changes during the read; they do not prevent a new run immediately afterward
+   or provide an atomic snapshot across collections. Apply any required freshness policy separately.
+
+Read from the primary, not a potentially lagging secondary. Use an appropriate acknowledged write
+concern and consistent read concern for the MongoDB deployment; rechecks are not a substitute for
+durability guarantees or a transaction when a stronger consistent snapshot is required.
+
+The start times are written by the sync process, not MongoDB or the broker. Workers must have
+synchronized UTC clocks; even so, clock adjustments can affect ordering. Concurrent runs can
+interleave, and an older run finishing later must not replace the selected newer overall attempt.
+For mutable fill rows, a concurrent run can make the record-count check fail; this is intentionally
+unavailable rather than a fallback.
+
+**Visibility limitation:** a failure before MongoDB records an attempt (including startup, account
+selection, connection/index initialization, or an attempt insert), or a MongoDB outage, can leave
+no evidence of a newer run. MongoDB alone therefore cannot prove that no later sync failed or was
+attempted. If a newer run may have been triggered or its outcome is uncertain, Alpha Agents must
+ask the operator to check the latest relevant manual GitHub Actions workflow runs and their selected
+accounts/statuses, as well as any local or legacy invocations and MongoDB availability. The operator
+must resolve failed, cancelled, still-running, or unrecorded attempts, for example by rerunning the
+selected account successfully, then verify the matching MongoDB attempt and feeds above. If this
+manual verification is unavailable or inconclusive, report the state as unknown; do not treat an
+older MongoDB success as proof of the latest outcome. Manual checking is an exceptional verification
+step, not a GitHub Actions query required for ordinary MongoDB reads.
+
 #### `depot_order_snapshots` — One atomic document per attempt
 
 ```json
@@ -586,6 +668,7 @@ _repo = MongoRepo(
   "display_name": null,
   "account_id": "<depot default settlement account UUID, or null on failure>",
   "depot_id": "<depot UUID>",
+  "run_id": "<ObjectId of account_sync_attempts, or null for a standalone attempt>",
   "sync_started_at": "<UTC BSON datetime>",
   "sync_completed_at": "<UTC BSON datetime, or null while in progress>",
   "status": "complete",
@@ -645,11 +728,9 @@ _repo = MongoRepo(
   and combination-order response shapes have not been verified. Missing quantities other than
   the documented `OPEN` executed-quantity case above fail the attempt.
 - A failed API request is recorded where MongoDB is available and the depot is known. Authentication,
-  depot discovery, a truncated depot list, or MongoDB failure can prevent any attempt from being
-  recorded; consumers must also check the overall sync outcome and cannot infer that an old
-  document reflects a later run. A missing depot ID cannot be recorded per depot. Full-sync order
-  failures are surfaced as errors; existing balance, position and transaction sync behavior is
-  otherwise preserved.
+  depot discovery, a truncated depot list, or MongoDB failure can prevent a per-depot attempt.
+  Consumers must follow the overall account contract above and cannot infer that an old document
+  reflects a later run. Full-sync order failures are surfaced as errors.
 
 #### `depot_orders` and `depot_order_fill_syncs` — Fill-aware order feed
 
@@ -706,7 +787,8 @@ the bundled documentation calls it an order-entry timestamp, so its exact fill-t
 verified. No transaction booking date is substituted.
 
 Each attempt has an independently inserted `depot_order_fill_syncs` document containing `_id`,
-`account_name`, `depot_id`, UTC BSON `sync_started_at`, nullable `sync_completed_at`, `status`
+`account_name`, `depot_id`, `run_id` (the overall ObjectId, or null for a standalone attempt),
+UTC BSON `sync_started_at`, nullable `sync_completed_at`, `status`
 (`in_progress`, `complete`, or `failed`), nullable `counts`, and nullable `error_code`
 (`order_fill_sync_failed` on failure). Completed attempt counts contain `discovered`, `inserted`,
 `updated`, `unchanged`, and `failed`; an incomplete order can count in both an outcome and
@@ -722,7 +804,7 @@ true, then recheck that the latest attempt is unchanged and complete. A later in
 can update individual order documents while they are being read. Old orders remain in the collection
 but are not necessarily in the latest list. Missing/failed/in-progress attempts, changed attempts,
 missing documents or incomplete order details mean the feed is not complete. Check the overall
-sync outcome too: failures before depot discovery or a MongoDB write can prevent an attempt record.
+sync contract above too: failures before depot discovery or a MongoDB write can prevent an attempt record.
 There is no automatic freshness deadline.
 
 An order is complete only when an explicit executions array reconciles with the aggregate executed
@@ -782,6 +864,7 @@ array; that observation does not establish that an empty list is authoritative.
 
 | Collection | On new data | When unchanged |
 | ---------- | ----------- | -------------- |
+| `account_sync_attempts` | Insert before authentication; finalize only after all required steps | Insert a new attempt |
 | `account_balances` | Insert on booked-balance value or available-cash value/currency change, or missing available-cash field | Touch `last_synced_at` only |
 | `depot_snapshots` | Insert new full-depot snapshot | Touch `last_synced_at` only |
 | `depot_order_snapshots` | Insert an attempt and atomically finalize its complete book or failure | Insert a new attempt |
@@ -791,6 +874,9 @@ array; that observation does not establish that an empty list is authoritative.
 
 ### Recent Changes
 
+- **Overall sync attempts**: Selected accounts now have persistent run status and correlated depot
+  feeds. See the [consumer contract](#account_sync_attempts--overall-account-sync-contract-for-alpha-agents)
+  for concurrency checks and the limitation when MongoDB cannot record a newer attempt.
 - **2026-11-05 — Available cash snapshots**: Account snapshots now retain `available_cash_amount` alongside booked `balance`, including intraday availability changes and refresh of legacy snapshots lacking the field. All 125 mocked tests and Ruff pass; live API timing has not been verified.
 - **2026-07-30 — Depot metadata preservation fix**: Depot sync no longer overwrites existing `held_since_date` / `purchase_price_at_entry` with null when the latest transaction window cannot derive entry metadata and quantity is unchanged.
 
@@ -803,10 +889,11 @@ uv sync --extra sync   # adds azure-functions, pymongo, dnspython
 ### Running Sync Tests
 
 ```bash
-uv run pytest tests/test_sync_service.py -v
+uv run pytest tests/test_overall_sync.py tests/test_sync_service.py tests/test_order_fill_sync.py -v
 ```
 
-Tests use `unittest.mock.AsyncMock` for the Comdirect client and `MagicMock` for `MongoRepo` — no real network or database calls.
+Tests use mocks and in-memory collections for the Comdirect client and MongoDB repository;
+they make no real network or database calls.
 
 ---
 

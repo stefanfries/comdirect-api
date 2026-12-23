@@ -1,15 +1,13 @@
 """Azure HTTP-triggered Function — Comdirect sync entry point."""
 
-import asyncio
 import json
 import logging
 
 import azure.functions as func
 
-from comdirect_api.client import ComdirectClient
 from functions.sync.mongo_repo import MongoRepo
 from functions.sync.settings import settings
-from functions.sync.sync_service import SyncService
+from functions.sync.sync_service import run_account_syncs
 
 logger = logging.getLogger(__name__)
 
@@ -42,29 +40,9 @@ async def comdirect_sync(req: func.HttpRequest) -> func.HttpResponse:
     try:
         await _repo.initialize()
 
-        # Sequential authentication — one push TAN approval per account
-        clients: dict[str, ComdirectClient] = {}
-        for name, account in settings.accounts.items():
-            logger.info("Authenticating %s...", name)
-            client = await ComdirectClient.create(
-                zugangsnummer=account.zugangsnummer.get_secret_value(),
-                pin=account.pin.get_secret_value(),
-            )
-            clients[name] = client
-
-        # Parallel sync across all authenticated clients
-        tasks = [
-            SyncService(
-                client,
-                _repo,
-                account_name=name,
-                display_name=settings.accounts[name].display_name,
-                depot_transactions_lookback=settings.depot_transactions_lookback,
-            ).run_full_sync()
-            for name, client in clients.items()
-        ]
-        results_list = await asyncio.gather(*tasks)
-        result = dict(zip(clients.keys(), results_list))
+        result = await run_account_syncs(
+            _repo, settings.accounts, settings.depot_transactions_lookback
+        )
 
     except Exception as exc:
         logger.exception("Sync failed: %s", exc)

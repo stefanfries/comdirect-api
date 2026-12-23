@@ -20,7 +20,8 @@ uv run ruff check .             # Lint
 - `src/comdirect_api/models/` — Pydantic V2 response models; all use automatic camelCase → snake_case conversion
 - `src/comdirect_api/settings.py` — credentials via pydantic-settings (`CLIENT_ID`, `CLIENT_SECRET`, and `ACCOUNTS__<NAME>__ZUGANGSNUMMER/PIN`)
 - `src/comdirect_api/utils.py` — timestamp utilities
-- `functions/sync/` — GitHub Actions entrypoint that syncs account snapshots to MongoDB Atlas
+- `functions/sync/` — GitHub Actions entrypoint that syncs account snapshots to MongoDB Atlas;
+  records an overall attempt per selected account before authentication
 
 ### Authentication flow
 
@@ -43,6 +44,9 @@ Order placement and the Livetrading quote flow are not implemented; order suppor
 - All models must use the camelCase alias config from Pydantic — don't add raw field names for API fields
 - The sync function (`functions/sync/`) runs via GitHub Actions `workflow_dispatch` — no server infrastructure needed
 - Sync inserts are idempotent; duplicate transactions are detected by ID before insert
+- Consumers must use the latest overall account attempt and correlate both depot feeds to its run ID;
+  see the [consumer contract](docs/ARCHITECTURE.md#account_sync_attempts--overall-account-sync-contract-for-alpha-agents).
+  An outage or failure before an attempt is recorded can leave no evidence of a newer run.
 
 ## External dependencies
 
