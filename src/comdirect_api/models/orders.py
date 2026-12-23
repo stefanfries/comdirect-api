@@ -17,6 +17,7 @@ class Execution(ComdirectBaseModel):
 
     execution_id: str | None = None
     execution_number: int | None = None
+    execution_status: str | None = None
     executed_quantity: AmountValue | None = None
     execution_price: AmountValue | None = None
     execution_timestamp: str | None = None

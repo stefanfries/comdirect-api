@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from comdirect_api.models.orders import Orders
+from comdirect_api.models.orders import Order, Orders
 from functions.sync.mongo_repo import MongoRepo, _date_to_datetime, _decimal_to_str
 from functions.sync.sync_service import SyncService
 
@@ -774,6 +774,78 @@ async def test_order_snapshot_accepts_recognizable_instrument_id():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["quantity", "executedQuantity", "openQuantity"])
+async def test_order_snapshot_fetches_details_for_missing_list_quantity(missing):
+    client, repo = AsyncMock(), AsyncMock()
+    client.get_depot_orders.return_value = _orders(_order(**{missing: None}))
+    client.get_order.return_value = Order(**_order())
+    repo.start_order_snapshot.return_value = "attempt"
+
+    await SyncService(client, repo, "test").sync_depot_orders("DEPOT1", "ACC1")
+
+    client.get_order.assert_awaited_once_with("ORDER1")
+    order = repo.finish_order_snapshot.await_args.args[2][0]
+    assert order["requested_quantity"] == {"value": "10", "unit": "XXC"}
+    assert order["executed_quantity"] == {"value": "0", "unit": "XXC"}
+    assert order["open_quantity"] == {"value": "10", "unit": "XXC"}
+
+
+@pytest.mark.asyncio
+async def test_order_snapshot_rejects_missing_detail_quantity_without_guessing():
+    client, repo = AsyncMock(), AsyncMock()
+    partial = _order(orderStatus="PARTIALLY_EXECUTED", executedQuantity=None)
+    client.get_depot_orders.return_value = _orders(partial)
+    client.get_order.return_value = Order(**partial)
+    repo.start_order_snapshot.return_value = "attempt"
+
+    with pytest.raises(ValueError, match="executed_quantity"):
+        await SyncService(client, repo, "test").sync_depot_orders("DEPOT1", "ACC1")
+
+    repo.finish_order_snapshot.assert_awaited_once_with(
+        "attempt", "failed", None, "order_sync_failed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_order_snapshot_derives_zero_for_documented_unfilled_open_status():
+    client, repo = AsyncMock(), AsyncMock()
+    unfilled = _order(executedQuantity=None)
+    client.get_depot_orders.return_value = _orders(unfilled)
+    client.get_order.return_value = Order(**unfilled)
+
+    await SyncService(client, repo, "test").sync_depot_orders("DEPOT1", "ACC1")
+
+    result = repo.finish_order_snapshot.await_args.args[2][0]
+    assert result["executed_quantity"] == {"value": "0", "unit": "XXC"}
+    assert result["open_quantity"] == {"value": "10", "unit": "XXC"}
+
+
+@pytest.mark.asyncio
+async def test_order_snapshot_does_not_infer_zero_from_malformed_quantity_object():
+    client, repo = AsyncMock(), AsyncMock()
+    malformed = _order(executedQuantity={"unit": "XXC"})
+    client.get_depot_orders.return_value = _orders(malformed)
+    client.get_order.return_value = Order(**malformed)
+
+    with pytest.raises(ValueError, match="executed_quantity"):
+        await SyncService(client, repo, "test").sync_depot_orders("DEPOT1", "ACC1")
+
+    assert repo.finish_order_snapshot.await_args.args[1] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_order_snapshot_rejects_changed_detail_status():
+    client, repo = AsyncMock(), AsyncMock()
+    client.get_depot_orders.return_value = _orders(_order(executedQuantity=None))
+    client.get_order.return_value = Order(**_order(orderStatus="PENDING"))
+
+    with pytest.raises(ValueError, match="do not match"):
+        await SyncService(client, repo, "test").sync_depot_orders("DEPOT1", "ACC1")
+
+    assert repo.finish_order_snapshot.await_args.args[1] == "failed"
+
+
+@pytest.mark.asyncio
 async def test_order_snapshot_mongo_attempt_and_atomic_finalization():
     repo = MongoRepo.__new__(MongoRepo)
     collection = AsyncMock()
@@ -868,7 +940,7 @@ async def test_full_sync_attempts_all_depot_order_books_before_other_depot_work(
     with pytest.raises(RuntimeError, match="transactions failed"):
         await SyncService(client, repo, "test").run_full_sync()
 
-    assert client.get_depot_orders.await_count == 2
+    assert client.get_depot_orders.await_count == 4
     assert repo.finish_order_snapshot.await_count == 2
 
 

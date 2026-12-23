@@ -622,27 +622,124 @@ _repo = MongoRepo(
   account UUID, not necessarily an individual order's settlement account. Each order is kept
   separate, even when instruments match; no underlying is inferred. All active securities orders
   are included, not only warrants. ISIN or WKN may be null, but at least one must be available.
-  Values are decimal strings with broker-provided units; no missing quantity is assumed to be zero.
-  Requested, executed and open values come directly from the order, not a reconstruction from fills.
+  Values are decimal strings with broker-provided units. Requested and open values come directly
+  from the broker, not a reconstruction from fills. When both list and detail omit executed quantity
+  for an `OPEN` order, the sync records zero in the open quantity's unit: Comdirect documents
+  `OPEN` as having zero executed quantity. No other missing quantity is assumed to be zero.
 - The sync requests all statuses and instrument details. It includes `PENDING`, `OPEN`,
   `PARTIALLY_EXECUTED` and `WAITING`; known terminal statuses are excluded. `UNKNOWN`, unfamiliar
   statuses, missing or duplicate order IDs, missing instrument identifiers or quantities,
   inconsistent quantities, and combination orders or suborders fail the entire attempt. The
   documented `PARTIALLY_EXECUTED` status requires both executed and open quantities above zero.
   Combination-order legs cannot currently be interpreted safely and are not flattened.
+- If an active list entry has missing or invalid quantities, the sync fetches its individual
+  order details and uses the detail quantities only when all three are present and valid and the
+  identity, depot, status and side do not conflict. The documented `OPEN` zero-execution rule above
+  is the only exception to requiring all three detail quantities. Otherwise the attempt fails.
+  Individual order-detail requests retry HTTP 429 three times.
 - The API documentation describes `paging.index` and `paging.matches` but does **not** document
   order-book paging request parameters. Only a response with index zero, an explicit `values`
   array, and `matches == len(values)` is accepted. A truncated page fails rather than becoming an
   empty or partial success. Live support for paging, consistency during concurrent order changes,
-  the presence of zero-valued quantity fields, and combination-order response shapes have not
-  been verified. In particular, if the broker omits a quantity even for an unfilled order, the
-  attempt fails until its semantics can be verified.
+  and combination-order response shapes have not been verified. Missing quantities other than
+  the documented `OPEN` executed-quantity case above fail the attempt.
 - A failed API request is recorded where MongoDB is available and the depot is known. Authentication,
   depot discovery, a truncated depot list, or MongoDB failure can prevent any attempt from being
   recorded; consumers must also check the overall sync outcome and cannot infer that an old
   document reflects a later run. A missing depot ID cannot be recorded per depot. Full-sync order
   failures are surfaced as errors; existing balance, position and transaction sync behavior is
   otherwise preserved.
+
+#### `depot_orders` and `depot_order_fill_syncs` — Fill-aware order feed
+
+The separate fill sync independently fetches the unfiltered order list and then `get_order()` for
+every returned order, including terminal orders. It does not change `depot_order_snapshots`.
+`depot_orders` has a unique `(account_name, depot_id, order_id)` index and one current document
+per observed broker order:
+
+```json
+{
+  "_id": "<MongoDB ObjectId>",
+  "account_name": "depot11",
+  "display_name": null,
+  "depot_id": "<depot UUID>",
+  "order_id": "<broker order ID>",
+  "creation_timestamp": "<broker string or null>",
+  "side": "BUY",
+  "order_type": "LIMIT",
+  "order_status": "PARTIALLY_EXECUTED",
+  "instrument_id": "<broker instrument ID or null>",
+  "isin": "DE000A1C34X7",
+  "wkn": "A1C34X",
+  "venue_id": "<broker venue ID or null>",
+  "quantity": { "value": "10", "unit": "XXC" },
+  "executed_quantity": { "value": "3", "unit": "XXC" },
+  "open_quantity": { "value": "7", "unit": "XXC" },
+  "cancelled_quantity": null,
+  "executions": [{
+    "execution_id": "<broker ID or null>",
+    "execution_number": 1,
+    "execution_status": "EXECUTED",
+    "executed_quantity": { "value": "3", "unit": "XXC" },
+    "execution_price": { "value": "2.50", "unit": "EUR" },
+    "execution_timestamp": "<broker string or null>",
+    "fees": null
+  }],
+  "execution_details_complete": true,
+  "recorded_at": "<UTC BSON datetime of first observation>",
+  "last_synced_at": "<UTC BSON datetime of last complete refresh, or null>",
+  "last_attempted_at": "<UTC BSON datetime>",
+  "sync_started_at": "<UTC BSON datetime>",
+  "sync_attempt_id": "<ObjectId of depot_order_fill_syncs attempt>",
+  "revision": 1
+}
+```
+
+Amount values are decimal strings with broker units; optional amounts and execution fields may be
+null. `executions` is null when no details have ever been observed, or an array of observed fills.
+Fees are explicitly unavailable and are never inferred. `execution_timestamp` is copied verbatim:
+the bundled documentation calls it an order-entry timestamp, so its exact fill-time meaning is not
+verified. No transaction booking date is substituted.
+
+Each attempt has an independently inserted `depot_order_fill_syncs` document containing `_id`,
+`account_name`, `depot_id`, UTC BSON `sync_started_at`, nullable `sync_completed_at`, `status`
+(`in_progress`, `complete`, or `failed`), nullable `counts`, and nullable `error_code`
+(`order_fill_sync_failed` on failure). Completed attempt counts contain `discovered`, `inserted`,
+`updated`, `unchanged`, and `failed`; an incomplete order can count in both an outcome and
+`failed`. A list-read failure may have zero discovered orders. Finalization is an atomic update
+of the attempt document, **not** an atomic multi-document order snapshot.
+
+Consumers must read the latest attempt for `(account_name, depot_id)` sorted by
+`sync_started_at` descending, then `_id` descending; never silently fall back to an older complete
+attempt. Only `complete` permits using the feed as the current observed order list. Query
+`depot_orders` with that account, depot, and `sync_attempt_id` equal to the attempt `_id`, require
+the number of records to equal `counts.discovered` and every `execution_details_complete` to be
+true, then recheck that the latest attempt is unchanged and complete. A later in-progress attempt
+can update individual order documents while they are being read. Old orders remain in the collection
+but are not necessarily in the latest list. Missing/failed/in-progress attempts, changed attempts,
+missing documents or incomplete order details mean the feed is not complete. Check the overall
+sync outcome too: failures before depot discovery or a MongoDB write can prevent an attempt record.
+There is no automatic freshness deadline.
+
+An order is complete only when an explicit executions array reconciles with the aggregate executed
+quantity and every fill has an ID or number, a positive quantity in the order unit, price, timestamp,
+and an `EXECUTED` or `SETTLED` execution status. An explicit empty list is accepted for zero
+executed quantity only if it does not erase previously observed fills. Missing fields, unknown
+execution status, inconsistent sums, anonymous fills or ambiguous changes are recorded as incomplete;
+previous fills are retained rather than cleared. Duplicate execution IDs/numbers are rejected.
+Optimistic revisions and attempt ordering protect against concurrent older writes; repeated refreshes
+do not append duplicate fills. `last_synced_at` advances only on a complete order refresh.
+
+**Live verification is still required.** The German documentation references execution statuses in
+its aggregate rule, but the bundled Swagger `Execution` schema does not define `executionStatus`;
+if the broker omits it, filled orders remain incomplete even if other fields are present. The
+documentation's example also has a null execution timestamp. The order-list history window,
+pagination parameters, default execution inclusion, whether detail responses contain all fills,
+and fee semantics are not verified. The sync rejects truncated lists and unresolved combinations
+rather than claiming a complete feed. It can only backfill terminal orders that the broker actually
+returns; `complete` does not prove complete historical coverage. A live read-only check confirmed
+that an `OPEN` order can omit `executedQuantity` and return an empty executions array. Other
+execution and history cases, and a complete live fill sync, remain unverified.
 
 #### `transactions` — Insert-only, idempotent
 
@@ -681,6 +778,8 @@ _repo = MongoRepo(
 | `account_balances` | Insert on booked-balance value or available-cash value/currency change, or missing available-cash field | Touch `last_synced_at` only |
 | `depot_snapshots` | Insert new full-depot snapshot | Touch `last_synced_at` only |
 | `depot_order_snapshots` | Insert an attempt and atomically finalize its complete book or failure | Insert a new attempt |
+| `depot_orders` | Upsert by account, depot, and broker order ID; preserve fills on incomplete reads | Refresh observation time |
+| `depot_order_fill_syncs` | Insert an attempt and finalize its counts and status | Insert a new attempt |
 | `transactions` | Insert | Skip (idempotent) |
 
 ### Recent Changes
@@ -756,7 +855,7 @@ full set using `PAGE_SIZE = 500` (values of 1000+ return HTTP 422 `ERROR_VALIDAT
 
 ### API Constraints
 
-- **Rate Limiting**: Comdirect enforces a rate limit on brokerage endpoints. The sync function retries 429 responses up to 3 times with exponential backoff (2s, 4s, 8s) for both `get_depot_positions` and `get_depot_transactions`.
+- **Rate Limiting**: Comdirect enforces a rate limit on brokerage endpoints. The sync function retries 429 responses up to 3 times with exponential backoff (2s, 4s, 8s) for `get_depot_positions`, `get_depot_transactions`, and individual order-detail requests. Order-book list requests are not retried.
 - **Depot transaction history**: Comdirect serves only about the last six months of depot transactions, regardless of `min-bookingDate`. Positions entered before that horizon cannot have `held_since_date` / `purchase_price_at_entry` derived, and no lookback setting changes this.
 - **T+1 booking**: Depot transactions are booked with `bookingDate = businessDate + 1`, and `settlementDate` is not populated for warrants. A position therefore appears in the depot one day before its transaction becomes visible, so entry metadata is filled in by the following sync.
 - **Session Duration**: ~30 minutes before token refresh required

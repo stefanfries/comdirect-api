@@ -3,12 +3,13 @@
 import asyncio
 import logging
 import re
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import httpx
 
 from comdirect_api.client import ComdirectClient
+from comdirect_api.models.base import AmountValue
 from comdirect_api.models.orders import Order, Orders
 from functions.sync.mongo_repo import MongoRepo
 
@@ -54,8 +55,8 @@ class SyncService:
         self._depot_transactions_lookback = depot_transactions_lookback
 
     @staticmethod
-    def _order_book(orders: Orders, depot_id: str) -> list[dict]:
-        """Validate completeness before exposing any order as a snapshot."""
+    def _validate_order_list(orders: Orders, depot_id: str) -> None:
+        """Validate order-book pagination and identities before fetching details."""
         paging = orders.paging
         if (
             "values" not in orders.model_fields_set
@@ -67,7 +68,6 @@ class SyncService:
         ):
             raise ValueError("Incomplete order-book response")
 
-        result = []
         seen: set[str] = set()
         for order in orders.values:
             if not order.order_id or not order.order_id.strip() or order.order_id in seen:
@@ -88,8 +88,76 @@ class SyncService:
                 continue
             if order.order_status not in ACTIVE_ORDER_STATUSES:
                 raise ValueError("Unrecognized or ambiguous order status")
-            result.append(SyncService._active_order(order))
+
+    @staticmethod
+    def _order_book(orders: Orders, depot_id: str) -> list[dict]:
+        """Validate completeness before exposing any order as a snapshot."""
+        SyncService._validate_order_list(orders, depot_id)
+        result = []
+        for order in orders.values:
+            if order.order_status in ACTIVE_ORDER_STATUSES:
+                result.append(SyncService._active_order(order))
         return result
+
+    @staticmethod
+    def _invalid_order_quantities(order: Order) -> list[str]:
+        invalid = []
+        for name in ("quantity", "executed_quantity", "open_quantity"):
+            amount = getattr(order, name)
+            if (
+                amount is None or amount.value is None or not amount.value.is_finite()
+                or amount.value < 0 or not amount.unit
+            ):
+                invalid.append(name)
+        return invalid
+
+    async def _resolve_order_book(self, orders: Orders, depot_id: str) -> tuple[Orders, list[dict]]:
+        """Resolve missing list quantities from a matching single-order response."""
+        self._validate_order_list(orders, depot_id)
+        resolved = []
+        for listed in orders.values:
+            if (
+                listed.order_status not in ACTIVE_ORDER_STATUSES
+                or not self._invalid_order_quantities(listed)
+            ):
+                resolved.append(listed)
+                continue
+            detail = await self._get_order_detail_with_retry(listed.order_id)
+            if (
+                detail.order_id != listed.order_id
+                or (detail.depot_id and detail.depot_id != depot_id)
+                or detail.order_status != listed.order_status
+                or (detail.side and detail.side != listed.side)
+            ):
+                raise ValueError("Order details do not match the order-book entry")
+            if (
+                detail.order_status == "OPEN"
+                and listed.executed_quantity is None
+                and detail.executed_quantity is None
+                and detail.open_quantity is not None
+                and detail.open_quantity.unit
+            ):
+                # Comdirect documents OPEN as having zero executed quantity.
+                detail = detail.model_copy(update={
+                    "executed_quantity": AmountValue(
+                        value=Decimal(0), unit=detail.open_quantity.unit
+                    )
+                })
+            invalid_detail = self._invalid_order_quantities(detail)
+            if invalid_detail:
+                raise ValueError(
+                    "Missing or invalid order quantities: list="
+                    + ",".join(self._invalid_order_quantities(listed))
+                    + "; detail="
+                    + ",".join(invalid_detail)
+                )
+            resolved.append(listed.model_copy(update={
+                "quantity": detail.quantity,
+                "executed_quantity": detail.executed_quantity,
+                "open_quantity": detail.open_quantity,
+            }))
+        result = orders.model_copy(update={"values": resolved})
+        return result, self._order_book(result, depot_id)
 
     @staticmethod
     def _active_order(order: Order) -> dict:
@@ -111,12 +179,9 @@ class SyncService:
             raise ValueError("Missing order instrument identifier")
 
         amounts = (order.quantity, order.executed_quantity, order.open_quantity)
-        if any(
-            amount is None or amount.value is None or not amount.value.is_finite()
-            or amount.value < 0 or not amount.unit
-            for amount in amounts
-        ):
-            raise ValueError("Missing or invalid order quantities")
+        invalid = SyncService._invalid_order_quantities(order)
+        if invalid:
+            raise ValueError("Missing or invalid order quantities: " + ", ".join(invalid))
         requested, executed, open_quantity = amounts
         if (
             requested.value <= 0
@@ -150,7 +215,7 @@ class SyncService:
             if not account_id or not account_id.strip():
                 raise ValueError("Missing settlement account identifier")
             orders = await self._client.get_depot_orders(depot_id=depot_id, with_attr="instrument")
-            snapshot = self._order_book(orders, depot_id)
+            _, snapshot = await self._resolve_order_book(orders, depot_id)
         except Exception:
             try:
                 await self._repo.finish_order_snapshot(
@@ -161,6 +226,171 @@ class SyncService:
             raise
         await self._repo.finish_order_snapshot(snapshot_id, "complete", snapshot, None)
         return {"status": "complete", "order_count": len(snapshot)}
+
+    @staticmethod
+    def _order_fill_document(order: Order, listed: Order, account_name: str,
+                             display_name: str | None, depot_id: str) -> dict:
+        if order.order_id != listed.order_id or (order.depot_id and order.depot_id != depot_id):
+            raise ValueError("Order detail identifier does not match the order book")
+        if order.order_status not in ACTIVE_ORDER_STATUSES | TERMINAL_ORDER_STATUSES:
+            raise ValueError("Unrecognized order detail status")
+        if order.side not in {"BUY", "SELL"}:
+            raise ValueError("Missing or invalid order detail side")
+        if order.sub_orders or order.order_type in {"ONE_CANCELS_OTHER", "NEXT_ORDER"}:
+            raise ValueError("Combination order cannot be resolved safely")
+        if (
+            order.order_status == listed.order_status == "OPEN"
+            and order.executed_quantity is None
+            and listed.executed_quantity is not None
+            and listed.executed_quantity.value == 0
+            and listed.executed_quantity.unit
+        ):
+            order = order.model_copy(update={"executed_quantity": listed.executed_quantity})
+
+        def amount(value, *, required=False):
+            if value is None or value.value is None or not value.unit:
+                if required:
+                    raise ValueError("Missing order or execution amount")
+                return None
+            if not value.value.is_finite() or value.value < 0:
+                raise ValueError("Invalid order or execution amount")
+            return {"value": str(value.value), "unit": value.unit}
+
+        quantity = amount(order.quantity, required=True)
+        executed = amount(order.executed_quantity, required=True)
+        if quantity["unit"] != executed["unit"] or Decimal(quantity["value"]) <= 0:
+            raise ValueError("Inconsistent order detail quantities")
+        open_quantity = amount(order.open_quantity)
+        cancelled_quantity = amount(order.cancelled_quantity)
+        if any(
+            item is not None and item["unit"] != quantity["unit"]
+            for item in (open_quantity, cancelled_quantity)
+        ):
+            raise ValueError("Inconsistent order detail quantity units")
+        if (
+            (order.order_status in {"OPEN", "PARTIALLY_EXECUTED"} and (
+                open_quantity is None or Decimal(open_quantity["value"]) <= 0
+            ))
+            or (order.order_status == "OPEN" and Decimal(executed["value"]) != 0)
+            or (order.order_status == "PARTIALLY_EXECUTED" and Decimal(executed["value"]) <= 0)
+            or (order.order_status in TERMINAL_ORDER_STATUSES and open_quantity is not None
+                and Decimal(open_quantity["value"]) != 0)
+        ):
+            raise ValueError("Inconsistent order detail status")
+
+        complete = order.executions is not None
+        execution_rows = None
+        if order.executions is not None:
+            execution_rows = []
+            total = Decimal(0)
+            for execution in order.executions:
+                fill_quantity = amount(execution.executed_quantity)
+                price = amount(execution.execution_price)
+                if (
+                    not fill_quantity or fill_quantity["unit"] != executed["unit"]
+                    or Decimal(fill_quantity["value"]) <= 0 or not price
+                    or not execution.execution_timestamp
+                    or execution.execution_status not in {"EXECUTED", "SETTLED"}
+                    or (not execution.execution_id and execution.execution_number is None)
+                ):
+                    complete = False
+                if fill_quantity and fill_quantity["unit"] == executed["unit"]:
+                    total += Decimal(fill_quantity["value"])
+                execution_rows.append({
+                    "execution_id": execution.execution_id,
+                    "execution_number": execution.execution_number,
+                    "execution_status": execution.execution_status,
+                    "executed_quantity": fill_quantity,
+                    "execution_price": price,
+                    "execution_timestamp": execution.execution_timestamp,
+                    "fees": None,
+                })
+            if total != Decimal(executed["value"]):
+                complete = False
+            keys = [
+                ("id", row["execution_id"]) if row["execution_id"]
+                else ("number", row["execution_number"])
+                for row in execution_rows
+                if row["execution_id"] or row["execution_number"] is not None
+            ]
+            if len(keys) != len(set(keys)):
+                raise ValueError("Duplicate execution identifier")
+
+        instrument = listed.instrument
+        return {
+            "account_name": account_name,
+            "display_name": display_name,
+            "depot_id": depot_id,
+            "order_id": order.order_id,
+            "creation_timestamp": order.creation_timestamp,
+            "side": order.side,
+            "order_type": order.order_type,
+            "order_status": order.order_status,
+            "instrument_id": order.instrument_id or listed.instrument_id,
+            "isin": instrument.isin if instrument else None,
+            "wkn": instrument.wkn if instrument else None,
+            "venue_id": order.venue_id,
+            "quantity": quantity,
+            "executed_quantity": executed,
+            "open_quantity": open_quantity,
+            "cancelled_quantity": cancelled_quantity,
+            "executions": execution_rows,
+            "execution_details_complete": complete,
+        }
+
+    async def _get_order_detail_with_retry(self, order_id: str) -> Order:
+        for attempt in range(4):
+            try:
+                return await self._client.get_order(order_id)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 429 or attempt == 3:
+                    raise
+                wait = 2 ** (attempt + 1)
+                logger.warning("Order detail rate limited, retrying in %ds", wait)
+                await asyncio.sleep(wait)
+        raise RuntimeError("Order detail retry exhausted")
+
+    async def sync_depot_order_fills(self, depot_id: str) -> dict:
+        started_at = datetime.now(UTC)
+        started_at = started_at.replace(microsecond=started_at.microsecond // 1000 * 1000)
+        attempt_id = await self._repo.start_order_fill_sync(
+            self._account_name, depot_id, started_at
+        )
+        counts = {"discovered": 0, "inserted": 0, "updated": 0, "unchanged": 0, "failed": 0}
+        try:
+            orders = await self._client.get_depot_orders(depot_id=depot_id, with_attr="instrument")
+            orders, _ = await self._resolve_order_book(orders, depot_id)
+            counts["discovered"] = len(orders.values)
+            for listed in orders.values:
+                try:
+                    detail = await self._get_order_detail_with_retry(listed.order_id)
+                    document = self._order_fill_document(
+                        detail, listed, self._account_name, self._display_name, depot_id
+                    )
+                    outcome, complete = await self._repo.upsert_depot_order(
+                        document, started_at, attempt_id
+                    )
+                    counts[outcome] += 1
+                    if not complete:
+                        counts["failed"] += 1
+                        logger.error("Incomplete execution details for order %s", listed.order_id)
+                except Exception as exc:
+                    counts["failed"] += 1
+                    logger.error(
+                        "Order detail sync failed for %s: %s", listed.order_id, type(exc).__name__
+                    )
+            if counts["failed"]:
+                raise ValueError("One or more order details could not be synchronized completely")
+        except Exception:
+            try:
+                await self._repo.finish_order_fill_sync(
+                    attempt_id, "failed", counts, "order_fill_sync_failed"
+                )
+            except Exception:
+                logger.exception("Could not record order fill sync failure for depot %s", depot_id)
+            raise
+        await self._repo.finish_order_fill_sync(attempt_id, "complete", counts, None)
+        return {"status": "complete", **counts}
 
     @staticmethod
     def _extract_instrument_identifiers(txn) -> tuple[str | None, str | None]:
@@ -623,6 +853,7 @@ class SyncService:
             raise ValueError("Incomplete depot list")
         order_failures = []
         order_results = []
+        fill_results = []
         for depot in depots.values:
             depot_id = depot.depot_id
             try:
@@ -637,10 +868,24 @@ class SyncService:
                 orders_result = {"status": "failed"}
             order_results.append(orders_result)
 
+        for depot in depots.values:
+            depot_id = depot.depot_id
+            try:
+                if not depot_id:
+                    raise ValueError("Missing depot identifier")
+                fill_result = await self.sync_depot_order_fills(depot_id)
+            except Exception as exc:
+                logger.error(
+                    "Order fill sync failed for depot %s: %s", depot_id, type(exc).__name__
+                )
+                order_failures.append(exc)
+                fill_result = {"status": "failed"}
+            fill_results.append(fill_result)
+
         if balance_failure is not None:
             raise balance_failure
 
-        for depot, orders_result in zip(depots.values, order_results):
+        for depot, orders_result, fill_result in zip(depots.values, order_results, fill_results):
             depot_id = depot.depot_id
             depot_transactions = await self._fetch_depot_transactions_with_retry(
                 depot_id=depot_id,
@@ -657,6 +902,7 @@ class SyncService:
             result["depots"].append({
                 "depot_id": depot_id,
                 "orders": orders_result,
+                "order_fills": fill_result,
                 "positions": positions_result,
                 "transactions": transactions_result,
             })

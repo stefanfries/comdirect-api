@@ -107,7 +107,8 @@ results = await asyncio.gather(*[s.run_full_sync() for s in services])
 ### Rate limit handling
 
 Comdirect throttles brokerage endpoints under parallel load. `sync_depot_positions` and `sync_depot_transactions` in `sync_service.py` retry on HTTP 429 up to 3 times with exponential backoff (2s → 4s → 8s).
-Order-book requests are not retried; a failure is recorded as a failed order snapshot when possible.
+Order-book requests are not retried; a failure is recorded when possible. Individual order-detail
+requests retry HTTP 429 up to three times (2, 4, and 8 seconds).
 
 ### GitHub Actions secrets
 
@@ -167,10 +168,12 @@ discovery or MongoDB writes can prevent an attempt from being recorded.
 
 Snapshots have no automatic expiry. Trigger a new sync after placing or changing orders and
 display the sync timestamps. See the [full order snapshot contract](ARCHITECTURE.md#depot_order_snapshots--one-atomic-document-per-attempt).
+Fill-aware order records and their separate attempts use the same `account_name` and `depot_id`;
+see the [fill feed contract](ARCHITECTURE.md#depot_orders-and-depot_order_fill_syncs--fill-aware-order-feed).
 
 ## Notes
 
 - Each account triggers a separate push TAN approval on the Comdirect mobile app.
-- `display_name` is stored in every document in `account_balances`, `depot_snapshots`, `depot_order_snapshots`, and `transactions` collections, making it easy to filter/display data per account in dashboards.
+- `display_name` is stored in every document in `account_balances`, `depot_snapshots`, `depot_order_snapshots`, `depot_orders`, and `transactions`. Fill-sync attempt documents use `account_name` without `display_name`.
 - For local runs, set `DEPOT_TRANSACTIONS_LOOKBACK_DAYS` (default: `365`) to tune how reliably entry date/entry price can be derived for long-held positions.
 - Idempotent transaction inserts skip documents with the same `transaction_id` — if `display_name` is added later, run a one-off backfill using `update_many({"account_name": ..., "display_name": None}, {"$set": {"display_name": ...}})`.
